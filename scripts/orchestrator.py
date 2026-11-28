@@ -31,12 +31,14 @@ from steps import (  # noqa: E402
     author_domain_terms,
     author_name_terms,
     residual_scan,
+    run_rulepack,
     company_terms,
     copyright_terms,
     prune_history,
     prune_patterns,
     assert_no_secrets,
     brand_pseudonym,
+    person_pseudonym,
     brand_worklist_terms,
     check_prerequisites,
     clone_or_copy_source,
@@ -77,6 +79,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     run_dir = run_dir_for(args.run_id)
     run_dir.mkdir(parents=True, exist_ok=True)
     rulepack = Path(args.rulepack).resolve()
+    if args.internal_cidr:
+        rulepack = run_rulepack(rulepack, run_dir, args.internal_cidr)
     if not rulepack.is_dir():
         print(f"WARNING: rulepack directory not found yet: {rulepack}", file=sys.stderr)
         print("Copy repo-sanitizer examples/rules before Gate 2 (see rules/README.md)", file=sys.stderr)
@@ -91,7 +95,11 @@ def cmd_init(args: argparse.Namespace) -> int:
         fast_mode=bool(args.fast),
         extra={
             "company_terms": company_terms(args.company, args.domain),
-            "prune_globs": prune_patterns(args.prune, defaults=not args.no_default_prune),
+            "prune_globs": prune_patterns(args.prune, defaults=not args.no_default_prune,
+                                          images=not args.keep_images),
+            "keep_images": bool(args.keep_images),
+            "person_terms": [p.strip() for p in args.person if p.strip()],
+            "internal_cidrs": list(args.internal_cidr),
             "auto_domains": not args.no_auto_domains,
             "author_names": args.author_names,
         },
@@ -115,11 +123,13 @@ def cmd_clone(args: argparse.Namespace) -> int:
     if prune:
         # Before ANY redaction: csv/sql/log files and vendored library code leave the
         # whole history, so nothing in them can survive a missed regex.
-        state.update(prune_history(dest, prune))
+        state.update(prune_history(dest, prune, images=not state.get("keep_images")))
         baseline["pruned_globs"] = prune
     if state.get("auto_domains", True):
         # Author-email domains + legal entity names from copyright headers.
-        state["auto_brand_terms"] = [*author_domain_terms(dest), *copyright_terms(dest)]
+        domains = author_domain_terms(dest)
+        state["auto_brand_terms"] = [
+            *domains, *copyright_terms(dest, company=(*state.get("company_terms", []), *domains))]
     # People from git history, redacted wherever their names appear (no NER needed).
     state["auto_person_terms"] = author_name_terms(dest, state.get("author_names", "full"))
     mark_gate(state_path, state, "clone", "sanitize")
@@ -155,7 +165,7 @@ def cmd_sanitize(args: argparse.Namespace) -> int:
     # Normal mode always continues into Pass-2/Pass-3, which is where the clean
     # clone is materialized. Fast mode has no brand pass.
     if (not _fast(state) or state.get("company_terms") or state.get("auto_brand_terms")
-            or state.get("auto_person_terms")):
+            or state.get("auto_person_terms") or state.get("person_terms")):
         state["brand_worklist"] = worklist
         mark_gate(state_path, state, "sanitize", "brand")
         print("\n=== GATE 2 COMPLETE: SANITIZE ===")
@@ -184,11 +194,12 @@ def cmd_brand_map(args: argparse.Namespace) -> int:
     # words ("repo", "app") and mangle unrelated content.
     # Fast mode never used the Pass-1 worklist (hostnames / account names / author first
     # names): only the user's company terms and the author-email-derived ones apply.
+    explicit = (*state.get("company_terms", []), *(args.term or ()))
     terms = brand_worklist_terms(
         sanitized,
-        extra_terms=tuple(args.term or ()),
-        seeds=(*state.get("company_terms", []), *state.get("auto_brand_terms", [])),
-        person_seeds=tuple(state.get("auto_person_terms", [])),
+        seeds=explicit,
+        auto_seeds=tuple(state.get("auto_brand_terms", [])),
+        person_seeds=(*state.get("person_terms", []), *state.get("auto_person_terms", [])),
         use_worklist=not _fast(state),
     )
 
@@ -198,11 +209,14 @@ def cmd_brand_map(args: argparse.Namespace) -> int:
         mark_gate(state_path, state, "brand", "package")
         return 0
 
-    person = frozenset(t.lower() for t in state.get("auto_person_terms", []))
-    brand_map = write_brand_map(terms, run_dir, person)
+    person = frozenset(t.lower() for t in (*state.get("person_terms", []), *state.get("auto_person_terms", [])))
+    # Company names / domains (given or derived) also match inside identifiers (`AcmeUtils`);
+    # people and NER finds match whole tokens only, so they cannot corrupt longer words.
+    literal = frozenset(t.lower() for t in (*explicit, *state.get("auto_brand_terms", []))) - person
+    brand_map = write_brand_map(terms, run_dir, person, literal)
     print(f"Pass-2 brand map ({len(terms)} terms): {brand_map}")
     for term in terms:
-        print(f"  {term} -> {brand_pseudonym(term)}")
+        print(f"  {term} -> {person_pseudonym(term) if term.lower() in person else brand_pseudonym(term)}")
 
     finalized = run_dir / "sanitized-brands"
     bundle = apply_brand_map(sanitized, brand_map, finalized)
@@ -232,7 +246,11 @@ def cmd_package(args: argparse.Namespace) -> int:
     print(f"Residual scan: {residual['total']} possible misses "
           f"({', '.join(f'{k}={v}' for k, v in list(residual['by_rule'].items())[:8]) or 'none'}) -> RESIDUAL.json")
 
-    zip_path = package_deliverable(run_dir, state["repo_slug"], residual)
+    zip_path = package_deliverable(
+        run_dir, state["repo_slug"], residual,
+        previous_manifest=Path(args.previous_manifest) if args.previous_manifest else None,
+        rulepack=Path(state["rulepack"]),
+    )
     mark_gate(state_path, state, "package", "done")
     print("\n=== GATE 3 COMPLETE: PACKAGE ===")
     print(f"Zip: {zip_path}")
@@ -269,12 +287,20 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Extra path to delete from all history before redaction (repeatable): a "
                              "git-filter-repo glob, or `name/` for a directory at any depth")
     init_p.add_argument("--no-default-prune", action="store_true",
-                        help="Do not prune the default set (*.sql *.csv *.tsv *.xml *.log *.dump, vendored "
-                             "library dirs, *.min.js/css)")
+                        help="Do not prune the default set (data dumps, non-build *.xml, vendored library "
+                             "dirs, compiled artifacts and archives, images, editor/IDE/backup files)")
     init_p.add_argument("--author-names", choices=["full", "all", "off"], default="full",
                         help="Redact the names of git authors wherever they appear in text (no NER): "
                              "full = 'First Last' forms and email handles (default); all = also single "
                              "first/last names of 5+ letters; off = none")
+    init_p.add_argument("--person", action="append", default=[],
+                        help="A person's name to redact everywhere as a whole word (repeatable): for people "
+                             "who appear in the code but never committed (folder names, S3 keys, notes)")
+    init_p.add_argument("--internal-cidr", action="append", default=[],
+                        help="The company's own address range that is not RFC 1918, e.g. 11.0.0.0/8 "
+                             "(repeatable; /8 /16 /24 /32): masked like a private IP")
+    init_p.add_argument("--keep-images", action="store_true",
+                        help="Do not prune images (by default logos/screenshots leave all history)")
     init_p.add_argument("--no-auto-domains", action="store_true",
                         help="Do not derive brand terms from commit author email domains")
     init_p.add_argument("--env-file")
@@ -301,6 +327,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     package_p = sub.add_parser("package", help="Gate 3: secret scan + zip deliverable")
     package_p.add_argument("--run-dir", required=True)
+    package_p.add_argument("--previous-manifest",
+                           help="MANIFEST.json of the last delivery of this repo: refuse to package an "
+                                "identical output (same HEAD commit/tree/objects)")
     package_p.set_defaults(func=cmd_package)
 
     status_p = sub.add_parser("status", help="Show run state")

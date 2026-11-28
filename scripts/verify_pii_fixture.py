@@ -46,11 +46,16 @@ PATTERN_ALIASES = {
 }
 
 
-def load_rulepack_patterns(rulepack: Path) -> dict[str, str]:
+def load_rulepack_patterns(rulepack: Path) -> dict[str, list[str]]:
+    """name -> every pattern with that name (several rules share a name on purpose: the
+    scrubber routes masking by name)."""
     import yaml
 
     data = yaml.safe_load((rulepack / "regex" / "pii_patterns.yaml").read_text(encoding="utf-8"))
-    return {p["name"]: p["pattern"] for p in data["patterns"]}
+    out: dict[str, list[str]] = {}
+    for p in data["patterns"]:
+        out.setdefault(p["name"], []).append(p["pattern"])
+    return out
 
 
 def planted_values(manifest: dict) -> dict[str, str]:
@@ -73,8 +78,8 @@ def check_patterns(manifest: dict, rulepack: Path) -> int:
             skipped.append(key)
             continue
         pattern_name = PATTERN_ALIASES.get(key, key)
-        regex = patterns.get(pattern_name)
-        if regex is None:
+        regexes = patterns.get(pattern_name)
+        if not regexes:
             unmatched.append(f"{key}: no rulepack pattern named '{pattern_name}'")
             continue
         # Some patterns need surrounding context (assignment form); test both.
@@ -83,7 +88,7 @@ def check_patterns(manifest: dict, rulepack: Path) -> int:
             candidates.append(f'AWS_SECRET_ACCESS_KEY = "{value}"')
         if pattern_name == "secret_url_param":
             candidates.append(f"https://example.com/x{value}")
-        if any(re.search(regex, c) for c in candidates):
+        if any(re.search(rx, c) for rx in regexes for c in candidates):
             matched += 1
         else:
             unmatched.append(f"{key}: value does not match /{pattern_name}/")

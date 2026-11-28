@@ -296,9 +296,12 @@ def main() -> int:
     p.add_argument("--company", action="append", default=[], help="Your company/brand name (repeatable); redacted in code, domains and history")
     p.add_argument("--domain", action="append", default=[], help="Company domain (repeatable)")
     p.add_argument("--prune", action="append", default=[], help="Extra path/glob to delete from history first (repeatable; `dir/` = any-depth directory)")
-    p.add_argument("--no-default-prune", action="store_true", help="Keep csv/sql/log files and vendored library code")
+    p.add_argument("--no-default-prune", action="store_true", help="Keep the default prune set (data dumps, non-build xml, vendored code, binaries, images, editor files)")
     p.add_argument("--author-names", choices=["full", "all", "off"], default="full", help="Redact git author names found in text: full (default) | all (also single names) | off")
     p.add_argument("--no-auto-domains", action="store_true", help="Do not derive brand terms from author email domains")
+    p.add_argument("--person", action="append", default=[], help="Person's name to redact as a whole word (repeatable)")
+    p.add_argument("--internal-cidr", action="append", default=[], help="Company's own non-RFC1918 range, e.g. 11.0.0.0/8 (repeatable)")
+    p.add_argument("--keep-images", action="store_true", help="Do not prune images from history")
     args = p.parse_args()
 
     global BATCH_ROOT
@@ -341,13 +344,16 @@ def main() -> int:
         repos = pending
 
     init_args: list[str] = []
-    for flag, vals in (("--company", args.company), ("--domain", args.domain), ("--prune", args.prune)):
+    for flag, vals in (("--company", args.company), ("--domain", args.domain), ("--prune", args.prune),
+                       ("--person", args.person), ("--internal-cidr", args.internal_cidr)):
         for v in vals:
             init_args += [flag, v]
     if args.no_default_prune:
         init_args.append("--no-default-prune")
     if args.no_auto_domains:
         init_args.append("--no-auto-domains")
+    if args.keep_images:
+        init_args.append("--keep-images")
     init_args += ["--author-names", args.author_names]
 
     worker_env = worker_env_from(env)

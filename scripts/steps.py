@@ -148,7 +148,14 @@ def clone_or_copy_source(source: str, dest: Path, *, fast: bool = False, mutate:
 # outright rather than scrubbed. A trailing "/" means "a directory of this name at
 # any depth"; anything else is a raw git-filter-repo --path-glob.
 DEFAULT_PRUNE = (
-    "*.sql", "*.csv", "*.tsv", "*.xml", "*.log", "*.dump",
+    "*.sql", "*.csv", "*.tsv", "*.log", "*.dump",
+    # XML is pruned EXCEPT build/config XML, which the code needs to build (it is redacted
+    # like any other text instead). See XML_PRUNE_REGEX.
+    "re:" + r"^(?!(?:.*/)?(?:pom|build|ivy[\w.-]*|settings|web|beans|persistence|AndroidManifest|"
+    r"log4j2?[\w.-]*|logback[\w.-]*|applicationContext[\w.-]*|[\w.-]*-context|[\w.-]*-servlet|"
+    r"checkstyle[\w.-]*|findbugs[\w.-]*|spotbugs[\w.-]*|pmd[\w.-]*|proguard[\w.-]*|struts[\w.-]*|"
+    r"hibernate[\w.-]*|ehcache[\w.-]*|faces-config|assembly|plugin)\.xml$)(?!(?:.*/)?res/[^/]+/[^/]+\.xml$)"
+    r".*\.xml$",
     "node_modules/", "bower_components/", "jspm_packages/", "vendor/", "third_party/",
     "third-party/", "Pods/", "Carthage/", "site-packages/", ".venv/", "venv/",
     "*.min.js", "*.min.css",
@@ -156,17 +163,42 @@ DEFAULT_PRUNE = (
     "AUTHORS", "*/AUTHORS", "AUTHORS.*", "*/AUTHORS.*", "CONTRIBUTORS", "*/CONTRIBUTORS",
     "CONTRIBUTORS.*", "*/CONTRIBUTORS.*", "MAINTAINERS", "*/MAINTAINERS", "OWNERS", "*/OWNERS",
     ".mailmap", "*/.mailmap",
+    # Compiled artifacts and archives: the text scanner never opens them, and a JAR can carry
+    # credentials, `Built-By:` names and whole company packages. Extension-less ones are
+    # caught by content (binary_blob_ids).
+    "*.jar", "*.war", "*.ear", "*.aar", "*.class", "*.job", "*.exec", "*.jfr", "*.hprof",
+    "*.so", "*.dll", "*.dylib", "*.exe", "*.o", "*.a", "*.lib", "*.obj", "*.pyc", "*.pyo",
+    "*.zip", "*.tar", "*.gz", "*.tgz", "*.bz2", "*.xz", "*.7z", "*.rar", "*.apk", "*.ipa",
+    "*.dmg", "*.pkg", "*.deb", "*.rpm", "*.msi", "*.bin", "*.dat", "*.db", "*.sqlite", "*.sqlite3",
+    # Office documents and PDFs (author metadata, screenshots, customer data).
+    "*.pdf", "*.doc", "*.docx", "*.xls", "*.xlsx", "*.ppt", "*.pptx", "*.odt", "*.ods", "*.odp",
+    # Editor, IDE, VCS and backup leftovers (lock files carry user + machine names).
+    "*~", "*.swp", "*.swo", "*.swn", "*.bak", "*.bkup", "*.backup", "*.orig", "*.rej", "*.tmp",
+    ".~lock.*", "*/.~lock.*", "~$*", "*/~$*", ".DS_Store", "*/.DS_Store", "Thumbs.db", "*/Thumbs.db",
+    "ajcore.*", "*/ajcore.*", ".idea/", ".settings/", ".svn/", ".hg/", ".vscode/", ".classpath",
+    "*/.classpath", ".project", "*/.project", "*.userlibraries", "*.iml", "*.launch",
+)
+# Images go too unless --keep-images: logos and screenshots identify the company and
+# show names, hosts and schemas that no text rule can see.
+IMAGE_PRUNE = (
+    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.bmp", "*.webp", "*.ico", "*.tif", "*.tiff",
+    "*.psd", "*.heic", "*.svgz",
 )
 
 
-def prune_patterns(extra: list[str] | None = None, *, defaults: bool = True) -> list[str]:
-    """Expand the prune list to git-filter-repo path globs (fnmatch; `*` crosses `/`)."""
+def prune_patterns(extra: list[str] | None = None, *, defaults: bool = True,
+                   images: bool = True) -> list[str]:
+    """Expand the prune list to git-filter-repo path matchers: globs (fnmatch; `*` crosses
+    `/`) and, for items prefixed `re:`, Python regexes over the whole path."""
     out: list[str] = []
-    for item in [*(DEFAULT_PRUNE if defaults else ()), *(extra or ())]:
+    base = [*(DEFAULT_PRUNE if defaults else ()), *(IMAGE_PRUNE if defaults and images else ())]
+    for item in [*base, *(extra or ())]:
         item = item.strip()
         if not item:
             continue
-        if item.endswith("/"):
+        if item.startswith("re:"):
+            out.append(item)
+        elif item.endswith("/"):
             name = item.rstrip("/")
             out += [f"{name}/*", f"*/{name}/*"]
         else:
@@ -174,15 +206,112 @@ def prune_patterns(extra: list[str] | None = None, *, defaults: bool = True) -> 
     return list(dict.fromkeys(out))
 
 
-def prune_history(repo: Path, globs: list[str]) -> dict:
-    """Delete every path matching `globs` from the whole history of `repo` (in place)."""
-    if not globs:
-        return {"pruned_globs": []}
-    cmd = ["git", "filter-repo", "--force", "--invert-paths"]
-    for g in globs:
-        cmd += ["--path-glob", g]
-    run(cmd, cwd=repo)
-    return {"pruned_globs": globs}
+# Leading bytes of blobs that are compiled code or archives whatever their file name:
+# ZIP/JAR/WAR/DOCX, Java class, ELF, Mach-O (+ fat), gzip, 7z, RAR, xz, bzip2.
+BINARY_MAGIC = (
+    b"PK\x03\x04", b"PK\x05\x06", b"\xca\xfe\xba\xbe", b"\x7fELF", b"\xcf\xfa\xed\xfe",
+    b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce", b"\x1f\x8b", b"7z\xbc\xaf\x27\x1c",
+    b"Rar!\x1a\x07", b"\xfd7zXZ\x00", b"BZh",
+)
+IMAGE_MAGIC = (b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM", b"II*\x00", b"MM\x00*", b"RIFF")
+
+
+def binary_blob_ids(repo: Path, *, images: bool = True) -> list[str]:
+    """Every blob in history whose CONTENT is an archive / compiled artifact (and, with
+    `images`, an image), so extension-less JARs (`build123@11.0.0.5`) are caught too."""
+    check = subprocess.run(
+        ["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype)"],
+        cwd=str(repo), capture_output=True, text=True, check=True,
+    ).stdout
+    blobs = [ln.split()[0] for ln in check.splitlines() if ln.endswith(" blob")]
+    magic = BINARY_MAGIC + (IMAGE_MAGIC if images else ())
+    found: list[str] = []
+    proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=str(repo),
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert proc.stdin and proc.stdout
+    try:
+        for sha in blobs:
+            proc.stdin.write(sha.encode() + b"\n")
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            size = int(header[2])
+            data = proc.stdout.read(size)
+            proc.stdout.read(1)  # trailing newline
+            head = data[:16]
+            if head.startswith(b"BM") and (len(data) < 26 or b"\0" not in data[:64]):
+                continue  # "BM..." text, not a bitmap
+            if head.startswith(b"RIFF") and data[8:12] != b"WEBP":
+                continue
+            if head.startswith(b"BZh") and not (len(head) > 3 and head[3:4].isdigit()):
+                continue
+            if any(head.startswith(m) for m in magic):
+                found.append(sha)
+    finally:
+        proc.stdin.close()
+        proc.wait()
+    return found
+
+
+def prune_history(repo: Path, globs: list[str], *, images: bool = True,
+                  by_content: bool = True) -> dict:
+    """Delete every path matching `globs` (and every archive/compiled blob, by content)
+    from the whole history of `repo` (in place)."""
+    blob_ids = binary_blob_ids(repo, images=images) if by_content else []
+    if not globs and not blob_ids:
+        return {"pruned_globs": [], "pruned_binary_blobs": 0}
+    if globs:
+        cmd = ["git", "filter-repo", "--force", "--invert-paths"]
+        for g in globs:
+            cmd += ["--path-regex", g[3:]] if g.startswith("re:") else ["--path-glob", g]
+        run(cmd, cwd=repo)
+    if blob_ids:
+        ids = repo.resolve() / ".git" / "pii-scrub-strip-blobs.txt"
+        ids.write_text("\n".join(blob_ids) + "\n")
+        try:
+            run(["git", "filter-repo", "--force", "--strip-blobs-with-ids", str(ids)], cwd=repo)
+        finally:
+            ids.unlink(missing_ok=True)
+    return {"pruned_globs": globs, "pruned_binary_blobs": len(blob_ids)}
+
+
+
+# ── Run-specific rules ────────────────────────────────────────────────────────
+_OCTET = r"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+
+
+def cidr_regex(cidr: str) -> str:
+    """`11.0.0.0/8` -> a regex for every address in it (octet-aligned prefixes only).
+    Also matches after a JSON/JS escape (`\\u003d11.0.1.56`)."""
+    net, _, bits = cidr.strip().partition("/")
+    octets = net.split(".")
+    if len(octets) != 4 or not all(o.isdigit() and int(o) < 256 for o in octets):
+        raise ValueError(f"not an IPv4 network: {cidr!r}")
+    n = int(bits or 32)
+    if n not in (8, 16, 24, 32):
+        raise ValueError(f"--internal-cidr supports /8, /16, /24 and /32 only: {cidr!r}")
+    keep = n // 8
+    parts = [re.escape(o) for o in octets[:keep]] + [_OCTET] * (4 - keep)
+    return (r"(?:(?<=\\u00[0-9a-fA-F]{2})|(?<![0-9A-Za-z._-]))" + r"\.".join(parts)
+            + r"(?![0-9]|\.[0-9])")
+
+
+def run_rulepack(base: Path, run_dir: Path, internal_cidrs: list[str] | None) -> Path:
+    """The rulepack for one run: `base` itself, or a copy under the run dir with rules for
+    the company's own non-RFC1918 address ranges appended (masked like private IPs)."""
+    if not internal_cidrs:
+        return base
+    dest = run_dir / "rulepack"
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(base, dest)
+    lines = ["", "  # ── Run-specific: the company's own address ranges (--internal-cidr) ──"]
+    for cidr in internal_cidrs:
+        pat = cidr_regex(cidr).replace("'", "''")
+        lines += [f"  - name: private_ipv4", f"    # internal range {cidr}",
+                  f"    pattern: '{pat}'", "    category: ENDPOINT", "    severity: HIGH", ""]
+    with (dest / "regex" / "pii_patterns.yaml").open("a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return dest
 
 
 # ── Company / domain seeds for the brand pass ─────────────────────────────────
@@ -353,8 +482,11 @@ _COPYRIGHT_RE = re.compile(
 )
 
 
-def copyright_terms(repo: Path, *, min_files: int = 2) -> list[str]:
-    """Legal-entity names found in copyright headers of the checked-out tree."""
+def copyright_terms(repo: Path, *, min_files: int = 2, company: tuple[str, ...] = ()) -> list[str]:
+    """Legal-entity names found in copyright headers of the checked-out tree that belong to
+    the company: an entity is kept only if it contains one of the `company` terms (user
+    company names, domain labels, author-email labels). Other entities are third-party
+    copyright holders (licensed code) and are left alone."""
     proc = subprocess.run(
         ["git", "grep", "-I", "-i", "-E", "copyright[^a-z]*(19|20)[0-9]{2}"],
         cwd=str(repo), capture_output=True, text=True, errors="replace",
@@ -368,7 +500,9 @@ def copyright_terms(repo: Path, *, min_files: int = 2) -> list[str]:
             if len(name) < 3 or any(p in low for p in _PUBLIC_LICENSORS):
                 continue
             counts.setdefault(name, set()).add(path)
-    return [n for n, files in sorted(counts.items(), key=lambda kv: -len(kv[1])) if len(files) >= min_files]
+    keys = [c.lower() for c in company if len(c) >= 3]
+    return [n for n, files in sorted(counts.items(), key=lambda kv: -len(kv[1]))
+            if len(files) >= min_files and any(k in n.lower() for k in keys)]
 
 
 def record_baseline(repo: Path, work_root: Path) -> dict:
@@ -509,6 +643,7 @@ def brand_worklist_terms(
     extra_terms: tuple[str, ...] = (),
     *,
     seeds: tuple[str, ...] = (),
+    auto_seeds: tuple[str, ...] = (),
     person_seeds: tuple[str, ...] = (),
     use_worklist: bool = True,
 ) -> list[str]:
@@ -516,6 +651,8 @@ def brand_worklist_terms(
 
     * `seeds` — company names / domain labels the user (or the author-email derivation)
       supplied: taken VERBATIM (never split on `.`), exempt from the noise filter.
+    * `auto_seeds` — company terms the pipeline derived (author-email domains, copyright
+      entities): verbatim, but plain dictionary words are dropped.
     * Pass-1 worklist findings + `extra_terms` — tokenised, then filtered: stopwords,
       machine/account noise, terms < 4 chars, and anything that would match inside a
       pseudonym. `use_worklist=False` (fast mode) skips the findings altogether.
@@ -541,6 +678,10 @@ def brand_worklist_terms(
         seed = seed.strip()
         if seed:
             terms.setdefault(seed.lower(), seed)
+    for seed in auto_seeds:                         # derived company terms: no plain words
+        seed = seed.strip()
+        if seed and not is_dictionary_word(seed):
+            terms.setdefault(seed.lower(), seed)
     for p in person_seeds:                          # git author names: verbatim, after the company
         p = p.strip()
         if p:
@@ -548,7 +689,8 @@ def brand_worklist_terms(
     for raw in ([*spans, *extra_terms] if use_worklist else list(extra_terms)):
         for token in _BRAND_TOKEN.findall(raw):
             low = token.lower()
-            if low in BRAND_STOPWORDS or low in NOISE_TERMS or len(token) < MIN_WORKLIST_LEN:
+            if (low in BRAND_STOPWORDS or low in NOISE_TERMS or len(token) < MIN_WORKLIST_LEN
+                    or is_dictionary_word(token)):
                 continue
             terms.setdefault(low, token)
     # Rows are case-insensitive, so `Snapdeal`/`snapdeal` is ONE row (two rows collide).
@@ -590,19 +732,72 @@ def person_pseudonym(term: str) -> str:
     return f"ANON_PER_{digest}"
 
 
-def write_brand_map(terms: list[str], work_root: Path, person: frozenset[str] = frozenset()) -> Path:
-    """Pass-2: deterministic brand map (literal, case-insensitive rows). Terms whose
-    lower-case form is in `person` map to ANON_PER_<hash>, the rest to ANON_ORG_<hash>."""
+# Words that are never a company or person by themselves. Global substring rules built from
+# them corrupt code (`compute` -> computeIfAbsent, `unicode`). Used for terms the pipeline
+# DERIVED (NER worklist, author-email domains); never for terms the user passed.
+TECH_WORDS = frozenset(
+    {
+        "compute", "computer", "unicode", "ascii", "utf", "json", "yaml", "http", "https", "html",
+        "script", "string", "integer", "number", "boolean", "object", "array", "class", "method",
+        "function", "module", "package", "import", "export", "public", "private", "static", "final",
+        "abstract", "interface", "service", "controller", "manager", "handler", "helper", "utils",
+        "util", "config", "configuration", "context", "session", "request", "response", "client",
+        "server", "socket", "thread", "worker", "queue", "cache", "cluster", "node", "kafka", "redis",
+        "mysql", "mongo", "oracle", "spring", "apache", "google", "amazon", "microsoft", "linux",
+        "android", "java", "python", "kotlin", "swift", "scala", "groovy", "maven", "gradle", "docker",
+        "kubernetes", "jenkins", "github", "gitlab", "bitbucket", "atlassian", "jira", "slack",
+        "notification", "engine", "pipeline", "scheduler",
+    }
+)
+_DICT_PATHS = ("/usr/share/dict/words", "/usr/dict/words")
+_ENGLISH: frozenset[str] | None = None
+
+
+def english_words() -> frozenset[str]:
+    """Lower-case English dictionary (system word list when present) plus TECH_WORDS."""
+    global _ENGLISH
+    if _ENGLISH is None:
+        words: set[str] = set(TECH_WORDS) | set(COMMON_WORDS) | set(NOISE_TERMS) | set(BRAND_STOPWORDS)
+        for p in _DICT_PATHS:
+            try:
+                # Only all-lower-case entries: capitalised ones are proper names (Hans, Rahul).
+                words |= {w.strip() for w in Path(p).read_text(errors="replace").split() if w.islower()}
+                break
+            except OSError:
+                continue
+        _ENGLISH = frozenset(words)
+    return _ENGLISH
+
+
+def is_dictionary_word(term: str) -> bool:
+    t = term.strip().lower()
+    return bool(re.fullmatch(r"[a-z]+", t)) and t in english_words()
+
+
+def boundary_pattern(term: str) -> str:
+    """Case-insensitive whole-token match: `Rahul` matches `Rahul,` `rahul_x` `/Rahul/` but
+    not `Rahulnagar` or `computeIfAbsent`-style substrings."""
+    return r"(?i)(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])"
+
+
+def write_brand_map(terms: list[str], work_root: Path, person: frozenset[str] = frozenset(),
+                    literal: frozenset[str] = frozenset()) -> Path:
+    """Pass-2: deterministic brand map. Terms whose lower-case form is in `literal` (company
+    names and domains: they must also be caught inside identifiers like `AcmeUtils`) are
+    case-insensitive substring rows; every other term (people, NER finds) matches whole
+    tokens only. Terms in `person` map to ANON_PER_<hash>, the rest to ANON_ORG_<hash>."""
     work_root.mkdir(parents=True, exist_ok=True)
-    rows = [
-        {
-            "pattern": term,
-            "replacement": person_pseudonym(term) if term.lower() in person else brand_pseudonym(term),
-            "is_regex": False,
-            "preserve_case": False,
-        }
-        for term in terms
-    ]
+    rows = []
+    for term in terms:
+        is_lit = term.lower() in literal
+        rows.append(
+            {
+                "pattern": term if is_lit else boundary_pattern(term),
+                "replacement": person_pseudonym(term) if term.lower() in person else brand_pseudonym(term),
+                "is_regex": not is_lit,
+                "preserve_case": False,
+            }
+        )
     path = work_root / "brand_map.json"
     path.write_text(json.dumps(rows, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
@@ -740,15 +935,96 @@ def residual_scan(clean: Path, rules: Path, *, per_rule_cap: int = 25) -> dict:
                 lst = samples.setdefault(name, [])
                 if len(lst) < per_rule_cap:
                     lst.append({"file": rel, "line": text.count("\n", 0, m.start()) + 1})
+    leftover_binaries = binary_blob_ids(clean, images=True)
+    if leftover_binaries:
+        counts["binary_blob_in_history"] = len(leftover_binaries)
+        samples["binary_blob_in_history"] = [{"blob": b} for b in leftover_binaries[:per_rule_cap]]
     return {"total": sum(counts.values()), "by_rule": dict(sorted(counts.items(), key=lambda kv: -kv[1])), "samples": samples}
 
 
-def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None = None) -> Path:
+def _tool_commit() -> str:
+    try:
+        return run(["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parents[1]).stdout.strip()
+    except Exception:  # noqa: BLE001 - not a git checkout (installed copy)
+        return "unknown"
+
+
+def _tree_digest(root: Path) -> str:
+    h = hashlib.sha256()
+    for f in sorted(p for p in root.rglob("*") if p.is_file()):
+        h.update(str(f.relative_to(root)).encode() + b"\0" + hashlib.sha256(f.read_bytes()).digest())
+    return h.hexdigest()[:16]
+
+
+def delivery_identity(clean: Path) -> dict:
+    """What makes two deliveries the same: HEAD commit, HEAD tree and the object set."""
+    objs = run(["git", "cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], cwd=clean).stdout.split()
+    return {
+        "head_commit": run(["git", "rev-parse", "HEAD"], cwd=clean).stdout.strip(),
+        "head_tree": run(["git", "rev-parse", "HEAD^{tree}"], cwd=clean).stdout.strip(),
+        "objects": len(objs),
+        "objects_sha256": hashlib.sha256("\n".join(sorted(objs)).encode()).hexdigest()[:16],
+    }
+
+
+def check_not_redelivery(identity: dict, previous_manifest: Path) -> None:
+    """Refuse to package output identical to an earlier delivery: a 're-delivery' that is the
+    same commit and objects means the fixes were never run on this repo."""
+    prev = json.loads(previous_manifest.read_text()).get("identity") or {}
+    same = [k for k in ("head_commit", "head_tree", "objects_sha256") if prev.get(k) and prev.get(k) == identity.get(k)]
+    if same:
+        raise RuntimeError(
+            f"This output is identical to the delivery in {previous_manifest} ({', '.join(same)} match). "
+            "Re-run the pipeline from the original source before delivering again."
+        )
+
+
+def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None = None,
+                        previous_manifest: Path | None = None, rulepack: Path | None = None) -> Path:
+    """Zip `clean/` with MANIFEST.json, RESIDUAL.json and gitleaks.json inside the zip, so
+    every delivery carries its own evidence."""
+    work_root = work_root.resolve()
     clean = work_root / "clean"
     zip_name = f"{repo_slug}_sanitized.zip"
     zip_path = work_root / zip_name
     if zip_path.exists():
         zip_path.unlink()
+
+    identity = delivery_identity(clean)
+    if previous_manifest is not None:
+        check_not_redelivery(identity, previous_manifest)
+
+    commits_before = (work_root / "commit_count_before.txt").read_text().strip()
+    bundle_sha = load_result_json(work_root / "sanitized").get("bundle_sha256", "unknown")
+    state: dict = {}
+    state_path = work_root / "run_state.json"
+    if state_path.is_file():
+        state = json.loads(state_path.read_text())
+
+    manifest = {
+        "repo_slug": repo_slug,
+        "source": state.get("source", ""),
+        "commits_before": int(commits_before) if commits_before.isdigit() else commits_before,
+        # History is delivered whole; the count is read back rather than assumed
+        # because the sanitizer drops commits that become empty after redaction.
+        "commits_delivered": int(
+            run(["git", "rev-list", "--count", "HEAD"], cwd=clean).stdout.strip()
+        ),
+        "identity": identity,
+        "tool_commit": _tool_commit(),
+        "rulepack_digest": _tree_digest(rulepack) if rulepack and rulepack.is_dir() else None,
+        "options": {k: state.get(k) for k in ("fast_mode", "company_terms", "person_terms", "internal_cidrs",
+                                               "prune_globs", "keep_images", "author_names") if k in state},
+        "pruned_binary_blobs": state.get("pruned_binary_blobs"),
+        "sanitizer_bundle_sha256": bundle_sha,
+        "secret_scan": "gitleaks.json",
+        "residual_scan": (
+            {"total": residual["total"], "by_rule": residual["by_rule"], "details": "RESIDUAL.json"}
+            if residual is not None else None
+        ),
+        "zip": zip_name,
+    }
+    (work_root / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
     excludes = [
         "*/node_modules/*",
@@ -759,32 +1035,7 @@ def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None =
         "*/.next/*",
         "*/__pycache__/*",
     ]
-    cmd = ["zip", "-r", str(zip_path), "clean", *[f"-x{pat}" for pat in excludes]]
-    run(cmd, cwd=work_root)
-
-    commits_before = (work_root / "commit_count_before.txt").read_text().strip()
-    bundle_sha = load_result_json(work_root / "sanitized").get("bundle_sha256", "unknown")
-    source = ""
-    state_path = work_root / "run_state.json"
-    if state_path.is_file():
-        source = json.loads(state_path.read_text()).get("source", "")
-
-    manifest = {
-        "repo_slug": repo_slug,
-        "source": source,
-        "commits_before": int(commits_before) if commits_before.isdigit() else commits_before,
-        # History is delivered whole; the count is read back rather than assumed
-        # because the sanitizer drops commits that become empty after redaction.
-        "commits_delivered": int(
-            run(["git", "rev-list", "--count", "HEAD"], cwd=clean).stdout.strip()
-        ),
-        "sanitizer_bundle_sha256": bundle_sha,
-        "secret_scan": "gitleaks.json",
-        "residual_scan": (
-            {"total": residual["total"], "by_rule": residual["by_rule"], "details": "RESIDUAL.json"}
-            if residual is not None else None
-        ),
-        "zip": zip_name,
-    }
-    (work_root / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    run(["zip", "-r", str(zip_path), "clean", *[f"-x{pat}" for pat in excludes]], cwd=work_root)
+    evidence = [n for n in ("MANIFEST.json", "RESIDUAL.json", "gitleaks.json") if (work_root / n).is_file()]
+    run(["zip", str(zip_path), *evidence], cwd=work_root)
     return zip_path

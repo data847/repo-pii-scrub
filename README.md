@@ -76,20 +76,51 @@ Set these once at the start (`init`, or `run_batch.py` flags that pass through t
 | `--domain acme.com` (repeatable) | The domain and its name label (`acme`) are both redacted, so `test.acme.com` and `stage.acme.com` become `test.ANON_ORG_….com`. |
 | `--prune GLOB` (repeatable) | Extra path deleted from **all history before redaction**. A trailing `/` means a directory at any depth. |
 | `--no-default-prune` | Keep the default prune set. |
+| `--keep-images` | Do not prune images (they are pruned by default: logos and screenshots identify the company and show names and hosts). |
+| `--person "Jane Doe"` (repeatable) | A person to redact everywhere as a whole word (`Jane`, `/Jane/`, `jane_x`, not `Janet`). For people who appear in the code but never committed: folder names, S3 keys, notes. |
+| `--internal-cidr 11.0.0.0/8` (repeatable) | The company's own address range when it is not RFC 1918 (`/8`, `/16`, `/24`, `/32`). Masked like a private IP, also inside escaped JSON. |
 | `--author-names full\|all\|off` | Redact the names of git authors wherever they appear in text, with no NER. `full` (default): `First Last` forms and email handles; `all`: also single first/last names of 5+ letters that are not common words. |
 | `--no-auto-domains` | Do not derive brand terms from commit author email domains. |
 
 By default the company is also derived from author email domains (free-mail,
 GitHub/GitLab and `example`/`localhost` domains are ignored).
 
-Every run also ends with a **residual scan**: the finished tree is re-checked against all the rules and `RESIDUAL.json` lists any file and line that still matches (no values), with a summary in `MANIFEST.json`. It reports only and never blocks.
+Every run also ends with a **residual scan**: the finished tree is re-checked against all
+the rules, and any archive, compiled or image blob still in history is counted. `package`
+puts `MANIFEST.json`, `RESIDUAL.json` and `gitleaks.json` **inside the zip**, so every
+delivery carries its evidence. The manifest records the HEAD commit, tree and object set,
+the tool commit, a rulepack digest and the options used. Pass the last delivery's
+manifest with `package --previous-manifest` and an identical output is refused: a
+"re-delivery" with the same objects means the fixes never ran on that repo.
 
 **Default prune set** (removed from every commit, before any scrubbing, in a copy
-of the source): `*.sql *.csv *.tsv *.xml *.log *.dump`, vendored library directories
-(`node_modules/ bower_components/ jspm_packages/ vendor/ third_party/ third-party/
-Pods/ Carthage/ site-packages/ .venv/ venv/`) and `*.min.js *.min.css`. Data dumps
-can hold secrets and PII in shapes no regex covers, so they are dropped rather than
-scrubbed.
+of the source):
+
+- data dumps: `*.sql *.csv *.tsv *.log *.dump`, and `*.xml` **except build/config XML**
+  (`pom.xml`, `build.xml`, `ivy*.xml`, `settings.xml`, `web.xml`, `AndroidManifest.xml`,
+  `log4j*/logback*.xml`, Spring/Hibernate/Struts config, Android `res/*/*.xml`), which is
+  kept and redacted so the code still builds;
+- vendored library directories (`node_modules/ bower_components/ jspm_packages/ vendor/
+  third_party/ third-party/ Pods/ Carthage/ site-packages/ .venv/ venv/`) and `*.min.js *.min.css`;
+- people lists: `AUTHORS`, `CONTRIBUTORS`, `MAINTAINERS`, `OWNERS`, `.mailmap`;
+- compiled artifacts and archives (`*.jar *.war *.ear *.class *.job *.exec *.so *.dll *.zip
+  *.tar *.gz *.7z *.apk …`), **plus any blob whose content is an archive or compiled
+  code whatever its name** (an extension-less JAR such as `build123@11.0.0.5` is caught by
+  its `PK` header). The text scanner never opens these, and a JAR can hold credentials,
+  `Built-By:` names and whole company packages;
+- office documents and PDFs; images (unless `--keep-images`);
+- editor, IDE and backup leftovers: `*~ *.swp *.bak *.bkup *.orig .~lock.* ajcore.* .idea/
+  .settings/ .svn/ .vscode/ .classpath .project *.iml *.userlibraries`.
+
+Data dumps can hold secrets and PII in shapes no regex covers, so they are dropped
+rather than scrubbed.
+
+**Brand map matching.** Company names and domains (given with `--company`/`--domain`,
+or derived from author-email domains) are replaced as substrings, so `AcmeUtils` is
+caught. Everything else (people, NER finds) matches whole words only, and derived terms
+that are plain dictionary or programming words (`compute`, `unicode`) are never mapped, so
+they cannot corrupt longer identifiers. Copyright holders are only treated as the company
+when they contain a company term; third-party holders in licensed code are left alone.
 
 ```bash
 python scripts/run_batch.py --repos-file repos.txt --company "Acme Corp" --domain acme.com

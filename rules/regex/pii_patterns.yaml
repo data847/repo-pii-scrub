@@ -18,7 +18,9 @@ patterns:
     #                        remotes (a `:` then a path with a `/`); a real email
     #                        followed by `:word`/`:port` (no slash) is still masked.
     # (?!invalid\b) keeps our own `@example.invalid` masks from re-matching.
-    pattern: '[a-zA-Z0-9_.+%-]+@(?:[a-zA-Z0-9-]+\.)+(?!invalid\b)[a-zA-Z]{2,}(?![A-Za-z0-9])(?!\.[A-Za-z0-9])(?!:[^\s@]*/)'
+    # `$` is allowed in the local part (`ab$@x.co.in`, shell-escaped addresses); a one-letter
+    # lower-case TLD catches mistyped addresses (`ab@domain.o`).
+    pattern: '[a-zA-Z0-9_.+%$-]+@(?:[a-zA-Z0-9-]+\.)+(?!invalid\b)(?:[a-zA-Z]{2,}|[a-z])(?![A-Za-z0-9])(?!\.[A-Za-z0-9])(?!:[^\s@]*/)'
     category: PII
     severity: HIGH
 
@@ -53,7 +55,8 @@ patterns:
 
   - name: credit_card
     # Visa / Mastercard / Amex / Discover (no spaces or with spaces/dashes)
-    pattern: '\b(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6011|65\d{2})[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{3,4}\b'
+    # Not part of a decimal (`0.4111…`, `4111….5`), a GUID/hex run or a longer number.
+    pattern: '(?<![0-9A-Za-z_.,-])(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6011|65\d{2})[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{3,4}(?![0-9A-Za-z_]|[.,]\d|-[0-9A-Fa-f])'
     category: PII
     severity: CRITICAL
 
@@ -234,7 +237,7 @@ patterns:
     # app-key / your-… / xxx / 000…) and env-var indirections (`%env(…)%`/`${…}`
     # excluded by the value class; `process.env.X` / `getenv()` / `config()` /
     # `ENV[…]` by the lookahead) — so it does not over-redact or break `%env(…)%`.
-    pattern: '(?i)\b[a-z0-9_.]*(?:passwd|password|pwd|secret|token|api[_-]?key|apikey|access[_-]?key(?:[_-]?id)?|secret[_-]?key|private[_-]?key|passphrase|client[_-]?secret|app[_-]?key|auth[_-]?(?:key|token)|[_.-]salt)\b[''"]?\s*[:=]\s*[''"]?(?!(?:REDACTED_|ANON_PER_|ANON_ORG_|TERM_|Author_|author_|user_[0-9a-f]))(?!(?:null|none|nil|true|false|undefined|changeme|change[_-]?me|your[_-]|example|placeholder|disabled|enabled|process\.env|os\.environ|getenv|env\(|config\(|ENV\[|app[_-](?:id|key|secret)\b|secret\b|password\b|token\b|[*xX]{3,}\b|0{4,}\b)[''"\s,;}#]?)([A-Za-z0-9_./+=:@!#^&*~|-]{5,})'
+    pattern: '(?i)\b[a-z0-9_.]*(?:passwd|password|pwd|secret|token|api[_-]?key|apikey|access[_-]?key(?:[_-]?id)?|secret[_-]?key|private[_-]?key|passphrase|client[_-]?secret|app[_-]?key|auth[_-]?(?:key|token)|[_.-]salt)\b[''"]?\s*[:=]\s*[''"]?(?!(?:REDACTED_|ANON_PER_|ANON_ORG_|TERM_|Author_|author_|user_[0-9a-f]))(?!(?:null|none|nil|true|false|undefined|changeme|change[_-]?me|your[_-]|example|placeholder|disabled|enabled|process\.env|os\.environ|getenv|env\(|config\(|ENV\[|app[_-](?:id|key|secret)\b|secret\b|password\b|token\b|[*xX]{3,}\b|0{4,}\b)[''"\s,;}#]?)([A-Za-z0-9_./+=:@!#^&*~|$%-]{4,})'
     category: SECRET
     severity: HIGH
 
@@ -450,7 +453,8 @@ patterns:
     # Person name after a comment tag: `@author Jane Doe`, `@author jane.doe`,
     # `Created by: Jane Doe`, `Author: J. Doe`. Takes the tag's name only (1 token,
     # then up to two Capitalised ones) so trailing prose is left alone.
-    pattern: '(?:@author|\b[Cc]reated[ \t]+[Bb]y|\b[Aa]uthor)[ \t]*:?[ \t]+[A-Za-z][\w.''-]*(?:[ \t]+[A-Z][\w.''-]*){0,2}'
+    # A bare `Author` needs a colon: "the original author or authors" is licence prose.
+    pattern: '(?:(?:@author|\b[Cc]reated[ \t]+[Bb]y)[ \t]*:?|\b[Aa]uthor[ \t]*:)[ \t]+[A-Za-z][\w.''-]*(?:[ \t]+[A-Z][\w.''-]*){0,2}'
     category: PII
     severity: HIGH
 
@@ -494,7 +498,8 @@ patterns:
     # internal git). Masked to REDACTED_PRIVATE_IPV4_<hash>; loopback / 0.0.0.0 stay.
     # Skipped: 5-part strings/OIDs, and version strings (`version=10.2.0.1`, `==10.2.0.1`,
     # `<version>…</version>`, `-10.2.0.1.jar`, `v10.2.0.1`, `x-10.2.0.1`).
-    pattern: '(?i)(?<![0-9A-Za-z._-])(?<![=><~]=)(?<!~>)(?<!\^)(?<!version>)(?<!version=)(?<!version=")(?<!version='')(?<!version:)(?<!version: )(?<!version": ")(?<!version":")(?<!ersion=\s)(?:10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?![0-9]|\.[0-9])(?!\.(?:jar|zip|tar|gz|tgz|war|so|dll|pom|exe|msi|rpm|deb|whl|egg|nupkg)\b)(?![-_][A-Za-z])(?!</version>)'
+    # Also after a JSON/JS escape (`\u003d10.65.80.49` inside an escaped URL).
+    pattern: '(?i)(?:(?<=\\u00[0-9a-f]{2})|(?<![0-9A-Za-z._-]))(?<![=><~]=)(?<!~>)(?<!\^)(?<!version>)(?<!version=)(?<!version=")(?<!version='')(?<!version:)(?<!version: )(?<!version": ")(?<!version":")(?<!ersion=\s)(?:10\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|172\.(?:1[6-9]|2\d|3[01])\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)|192\.168\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))(?![0-9]|\.[0-9])(?!\.(?:jar|zip|tar|gz|tgz|war|so|dll|pom|exe|msi|rpm|deb|whl|egg|nupkg)\b)(?![-_][A-Za-z])(?!</version>)'
     category: ENDPOINT
     severity: HIGH
 
@@ -566,4 +571,65 @@ patterns:
     # (name reused so the scrubber masks only the host and keeps scheme/port/path).
     pattern: '\b(?:spark|ssh|git|ftp|sftp|scp|ws|wss|kafka|hdfs|nats|mqtt|ldaps?|smtps?|rtmp|tcp)://[^\s"''<>]+'
     category: ENDPOINT
+    severity: MEDIUM
+
+  # ════════════════════════════════════════════════════════════════
+  # Round 3 (verification report 2026-11-28): misses found in two re-delivered repos.
+  # ════════════════════════════════════════════════════════════════
+
+  - name: cli_password
+    # Postman-Token header values in any JSON layout (pretty-printed across lines too) or as
+    # a raw `Postman-Token: <uuid>` header. Value only.
+    pattern: '(?i)Postman-Token["'']?\s*(?:,\s*["'']value["'']\s*:\s*["'']|:\s*["'']?)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})'
+    category: SECRET
+    severity: LOW
+
+  - name: cli_password
+    # Password on a mysql/mysqldump/mysqladmin command line: `-psnap`, `-p'x'`, `--password=x`.
+    pattern: '\bmysql(?:dump|admin|import|check)?\b[^\n|;&]*?\s(?:-p|--password=)[''"]?([^\s''"]{2,})'
+    category: SECRET
+    severity: HIGH
+
+  - name: cli_password
+    # Host on a database client command line: `mysql -h proddb01`, `psql -h db1`, `--host=x`.
+    pattern: '\b(?:mysql(?:dump|admin|import|check)?|psql|pg_dump|pg_restore|mongo(?:sh|dump|restore)?|redis-cli)\b[^\n|;&]*?\s(?:-h[ \t]*|--host[= ])(?!localhost\b|127\.0\.0\.1\b|\$)([A-Za-z0-9][A-Za-z0-9_.-]*[A-Za-z0-9])'
+    category: ENDPOINT
+    severity: MEDIUM
+
+  - name: cli_password
+    # `password = x` lines in my.cnf / ini / properties files (unquoted, no keyword prefix).
+    pattern: '(?im)^[ \t]*(?:password|passwd|pass|pwd)[ \t]*[=:][ \t]*(?!\$\{|%env|\{\{|<)([^\s#;''"][^\s#;]{1,})'
+    category: SECRET
+    severity: HIGH
+
+  - name: cli_password
+    # Account@host with a cloud/OS default account: `ec2-user@build-box` (host only).
+    pattern: '\b(?:ec2-user|ubuntu|centos|admin|root|deploy|jenkins)@(?!example\.invalid)([A-Za-z0-9][A-Za-z0-9_.-]*[A-Za-z0-9])'
+    category: ENDPOINT
+    severity: MEDIUM
+
+  - name: cli_password
+    # A `root` account in config: username="root", user: root, login=root. Value only.
+    pattern: '(?i)\b(?:user(?:name)?|login|db[_-]?user)["'']?[ \t]*[:=][ \t]*["'']?(root)(?![\w.-])'
+    category: SECRET
+    severity: LOW
+
+  - name: phone_ru_keyed
+    # `Developer: Jane Doe` / `Developer Name - J. Doe` lines (name only, key kept).
+    pattern: '(?i:\bdeveloper(?:[ \t]+name)?)[ \t]*[:=-][ \t]*((?:[A-Z][\w.''-]*|[a-z]+\.[a-z][\w.''-]*)(?:[ \t]+[A-Z][\w.''-]*){0,2})'
+    category: PII
+    severity: HIGH
+
+  - name: phone_ru_keyed
+    # Person-named branches in merge messages: `Merge branch 'rahul/fix-x'`,
+    # `Merge remote-tracking branch 'origin/ankit_dev'` -> the person segment only.
+    # Generic prefixes (feature/, release/, hotfix/ …) are left.
+    pattern: '\bMerge (?:remote-tracking )?branch ''(?:origin/|upstream/)?(?!(?:feature|features|feat|bugfix|bug|fix|fixes|hotfix|release|releases|dev|develop|development|master|main|staging|stage|prod|production|test|testing|qa|uat|chore|refactor|perf|docs|ci|build|task|story|epic|wip|tmp|temp|sprint|version|v\d)[/_-])([A-Za-z][A-Za-z]+)[/_-]'
+    category: PII
+    severity: MEDIUM
+
+  - name: phone_ru_keyed
+    # The account in `Merge pull request #12 from jdoe/branch` is a person's username.
+    pattern: '\bMerge pull request #\d+ from ([A-Za-z0-9][A-Za-z0-9-]*)/'
+    category: PII
     severity: MEDIUM

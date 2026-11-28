@@ -82,7 +82,8 @@ deny_globs:
   - "**/*.sql"
   - "**/*.csv"
   - "**/*.tsv"
-  - "**/*.xml"
+  # *.xml is NOT denied here: the orchestrator prunes data XML before Pass-1 but keeps
+  # build/config XML (pom.xml, build.xml, Android res/ …) so the code still builds.
   - "**/*.log"
   - "**/*.dump"
 
