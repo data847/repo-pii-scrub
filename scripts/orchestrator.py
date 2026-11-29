@@ -45,10 +45,16 @@ from steps import (  # noqa: E402
     materialize_clean,
     package_deliverable,
     record_baseline,
+    redaction_token_count,
     sanitize,
     scan_pre,
     write_brand_map,
 )
+
+
+# A handful of tokens can be legitimate (a repo that documents its own redaction); an
+# earlier scrub's output has thousands.
+REDACTED_SOURCE_LIMIT = 10
 
 
 def run_dir_for(run_id: str) -> Path:
@@ -102,6 +108,7 @@ def cmd_init(args: argparse.Namespace) -> int:
             "internal_cidrs": list(args.internal_cidr),
             "auto_domains": not args.no_auto_domains,
             "author_names": args.author_names,
+            **({"zip_name": args.zip_name} if args.zip_name else {}),
         },
     )
     print(json.dumps({"run_dir": str(run_dir), **state}, indent=2))
@@ -119,6 +126,13 @@ def cmd_clone(args: argparse.Namespace) -> int:
     dest = run_dir / "source"
     prune = state.get("prune_globs", [])
     clone_or_copy_source(source, dest, fast=_fast(state), mutate=bool(prune))
+    tokens = redaction_token_count(dest)
+    if tokens >= REDACTED_SOURCE_LIMIT and not args.allow_redacted_source:
+        raise SystemExit(
+            f"The source already carries {tokens} redaction tokens (ANON_ORG_/ANON_PER_/REDACTED_): it is the "
+            "output of an earlier scrub, not the original repository. Re-running on it cannot undo that run's "
+            "replacements. Point --source at the original repository (or pass --allow-redacted-source)."
+        )
     baseline = record_baseline(dest, run_dir)
     if prune:
         # Before ANY redaction: csv/sql/log files and vendored library code leave the
@@ -210,10 +224,12 @@ def cmd_brand_map(args: argparse.Namespace) -> int:
         return 0
 
     person = frozenset(t.lower() for t in (*state.get("person_terms", []), *state.get("auto_person_terms", [])))
+    # Names the operator supplied also match as camelCase parts (`ReportUtil<Name>`).
+    camel = frozenset(t.lower() for t in state.get("person_terms", []))
     # Company names / domains (given or derived) also match inside identifiers (`AcmeUtils`);
     # people and NER finds match whole tokens only, so they cannot corrupt longer words.
     literal = frozenset(t.lower() for t in (*explicit, *state.get("auto_brand_terms", []))) - person
-    brand_map = write_brand_map(terms, run_dir, person, literal)
+    brand_map = write_brand_map(terms, run_dir, person, literal, camel)
     print(f"Pass-2 brand map ({len(terms)} terms): {brand_map}")
     for term in terms:
         print(f"  {term} -> {person_pseudonym(term) if term.lower() in person else brand_pseudonym(term)}")
@@ -250,11 +266,13 @@ def cmd_package(args: argparse.Namespace) -> int:
         run_dir, state["repo_slug"], residual,
         previous_manifest=Path(args.previous_manifest) if args.previous_manifest else None,
         rulepack=Path(state["rulepack"]),
+        zip_name=args.zip_name,
     )
+    state["zip"] = zip_path.name
     mark_gate(state_path, state, "package", "done")
     print("\n=== GATE 3 COMPLETE: PACKAGE ===")
     print(f"Zip: {zip_path}")
-    print(f"Manifest: {run_dir / 'MANIFEST.json'}")
+    print(f"Manifest: {run_dir / 'MANIFEST.json'} (full, keep private; the zip carries a value-free copy)")
     return 0
 
 
@@ -303,12 +321,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Do not prune images (by default logos/screenshots leave all history)")
     init_p.add_argument("--no-auto-domains", action="store_true",
                         help="Do not derive brand terms from commit author email domains")
+    init_p.add_argument("--zip-name",
+                        help="Name of the delivered zip (default <repo-slug>_sanitized.zip). Packaging "
+                             "refuses a name containing any company or person term the run redacts")
     init_p.add_argument("--env-file")
     init_p.set_defaults(func=cmd_init)
 
     clone_p = sub.add_parser("clone", help="Gate 1: clone or copy source")
     clone_p.add_argument("--run-dir", required=True)
     clone_p.add_argument("--source", help="Override source from init")
+    clone_p.add_argument("--allow-redacted-source", action="store_true",
+                         help="Accept a source that is already the output of a scrub (its earlier "
+                              "replacements stay as they are)")
     clone_p.set_defaults(func=cmd_clone)
 
     sanitize_p = sub.add_parser("sanitize", help="Gate 2: scrub PII")
@@ -330,6 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
     package_p.add_argument("--previous-manifest",
                            help="MANIFEST.json of the last delivery of this repo: refuse to package an "
                                 "identical output (same HEAD commit/tree/objects)")
+    package_p.add_argument("--zip-name", help="Override the zip name set at init")
     package_p.set_defaults(func=cmd_package)
 
     status_p = sub.add_parser("status", help="Show run state")

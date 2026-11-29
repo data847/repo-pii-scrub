@@ -614,6 +614,40 @@ patterns:
     category: SECRET
     severity: LOW
 
+  - name: cli_password
+    # Password on a MongoDB tool command line: `mongoexport -u app -p s3cret`,
+    # `mongodump --password=x`, `mongo -pX`. Value only; `$VAR` references are left.
+    pattern: '\bmongo(?:sh|dump|restore|export|import|stat|top|files)?\b[^\n|;&]*?\s(?:-p[ \t]*|--password[= ][ \t]*)[''"]?(?!-|\$[A-Za-z_{])((?:\\.|[^\s''"\\])(?:\\.|[^\s''"\\]){1,})'
+    category: SECRET
+    severity: HIGH
+
+  - name: cli_password
+    # `-u<user> -p<password>` pair on any command line, whatever the command is called
+    # (`$MYSQL -uroot -pX`, `${DB_CLIENT} -u app -pX`). Value only.
+    pattern: '(?<![\w-])-u[ \t]?[^\s''"-][^\s''"]*[ \t]+-p(?!-|\$[A-Za-z_{]|ort\b|ath\b|rofile\b)[''"]?((?:\\.|[^\s''"\\])(?:\\.|[^\s''"\\]){1,})'
+    category: SECRET
+    severity: HIGH
+
+  - name: cli_password
+    # Quoted password assignment, including shell-escaped characters (`PASS="ab\$cd"`):
+    # PASSWORD="x", MYSQL_PASS='x', db.password = "x". Templates/variables are left.
+    pattern: '(?i)\b(?:[\w.-]*[_.-])?(?:password|passwd|pass|pwd)\b[ \t]*[:=][ \t]*"(?!\$\{|\$[A-Za-z_]|%|\{\{|<)((?:\\.|[^"\\\n]){2,})"'
+    category: SECRET
+    severity: HIGH
+
+  - name: cli_password
+    # Same, single-quoted.
+    pattern: '(?i)\b(?:[\w.-]*[_.-])?(?:password|passwd|pass|pwd)\b[ \t]*[:=][ \t]*''(?!\$\{|\$[A-Za-z_]|%|\{\{|<)([^''\n]{2,})'''
+    category: SECRET
+    severity: HIGH
+
+  - name: cli_password
+    # `password=x` inside a string or command, not at line start: `echo "password=x" >> ~/.my.cnf`,
+    # `--db-password=x`. Value only, escapes included.
+    pattern: '(?i)(?<![\w.-])(?:password|passwd|pwd)=(?!\$\{|\$[A-Za-z_]|%|\{\{|<)((?:\\.|[^\s"''\;&|<>]){2,})'
+    category: SECRET
+    severity: HIGH
+
   - name: phone_ru_keyed
     # `Developer: Jane Doe` / `Developer Name - J. Doe` lines (name only, key kept).
     pattern: '(?i:\bdeveloper(?:[ \t]+name)?)[ \t]*[:=-][ \t]*((?:[A-Z][\w.''-]*|[a-z]+\.[a-z][\w.''-]*)(?:[ \t]+[A-Z][\w.''-]*){0,2})'

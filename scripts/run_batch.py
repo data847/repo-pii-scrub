@@ -185,7 +185,8 @@ def pipeline_repo(
             _write_repo_log(slug, log, root)
             return result
 
-    zip_path = run_dir / f"{slug}_sanitized.zip"
+    final = json.loads(state_path.read_text()) if state_path.is_file() else {}
+    zip_path = run_dir / final.get("zip", f"{slug}_sanitized.zip")
     result = {
         "slug": slug,
         "status": "done",

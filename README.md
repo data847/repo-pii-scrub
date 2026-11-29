@@ -77,10 +77,16 @@ Set these once at the start (`init`, or `run_batch.py` flags that pass through t
 | `--prune GLOB` (repeatable) | Extra path deleted from **all history before redaction**. A trailing `/` means a directory at any depth. |
 | `--no-default-prune` | Keep the default prune set. |
 | `--keep-images` | Do not prune images (they are pruned by default: logos and screenshots identify the company and show names and hosts). |
-| `--person "Jane Doe"` (repeatable) | A person to redact everywhere as a whole word (`Jane`, `/Jane/`, `jane_x`, not `Janet`). For people who appear in the code but never committed: folder names, S3 keys, notes. |
+| `--person "Jane Doe"` (repeatable) | A person to redact everywhere as a whole word (`Jane`, `/Jane/`, `jane_x`, `dev-jane-fix`, not `Janet`), and as a camelCase part (`ReportUtilJane`, `janeUtils`). For people who appear in the code but never committed: folder names, S3 keys, branch names, notes. |
 | `--internal-cidr 11.0.0.0/8` (repeatable) | The company's own address range when it is not RFC 1918 (`/8`, `/16`, `/24`, `/32`). Masked like a private IP, also inside escaped JSON. |
 | `--author-names full\|all\|off` | Redact the names of git authors wherever they appear in text, with no NER. `full` (default): `First Last` forms and email handles; `all`: also single first/last names of 5+ letters that are not common words. |
 | `--no-auto-domains` | Do not derive brand terms from commit author email domains. |
+| `--zip-name NAME` (also on `package`) | Name of the delivered zip (default `<repo-slug>_sanitized.zip`). Packaging refuses a name that contains any company or person term the run redacts. |
+
+`clone --allow-redacted-source` accepts a source that is already the output of a scrub.
+Without it, a source carrying this pipeline's own tokens (`ANON_ORG_…`, `ANON_PER_…`,
+`REDACTED_…`) is refused: re-running on an output cannot undo the first run's
+replacements, so always start from the original repository.
 
 By default the company is also derived from author email domains (free-mail,
 GitHub/GitLab and `example`/`localhost` domains are ignored).
@@ -89,7 +95,10 @@ Every run also ends with a **residual scan**: the finished tree is re-checked ag
 the rules, and any archive, compiled or image blob still in history is counted. `package`
 puts `MANIFEST.json`, `RESIDUAL.json` and `gitleaks.json` **inside the zip**, so every
 delivery carries its evidence. The manifest records the HEAD commit, tree and object set,
-the tool commit, a rulepack digest and the options used. Pass the last delivery's
+the tool commit, a digest of the pipeline code, a rulepack digest and the options used.
+The copy inside the zip is value-free: no source path or repo slug, and the options are
+counts only (how many company terms, people, ranges), so it cannot map a pseudonym back.
+The full manifest stays in the run directory, beside the zip; keep it private. Pass the last delivery's
 manifest with `package --previous-manifest` and an identical output is refused: a
 "re-delivery" with the same objects means the fixes never ran on that repo.
 
@@ -108,7 +117,8 @@ of the source):
   code whatever its name** (an extension-less JAR such as `build123@11.0.0.5` is caught by
   its `PK` header). The text scanner never opens these, and a JAR can hold credentials,
   `Built-By:` names and whole company packages;
-- office documents and PDFs; images (unless `--keep-images`);
+- office documents and PDFs, also by content: an Excel/Word 97 file (OLE header) or PDF
+  with no extension is removed like one with; images (unless `--keep-images`);
 - editor, IDE and backup leftovers: `*~ *.swp *.bak *.bkup *.orig .~lock.* ajcore.* .idea/
   .settings/ .svn/ .vscode/ .classpath .project *.iml *.userlibraries`.
 

@@ -212,6 +212,8 @@ BINARY_MAGIC = (
     b"PK\x03\x04", b"PK\x05\x06", b"\xca\xfe\xba\xbe", b"\x7fELF", b"\xcf\xfa\xed\xfe",
     b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xfe\xed\xfa\xce", b"\x1f\x8b", b"7z\xbc\xaf\x27\x1c",
     b"Rar!\x1a\x07", b"\xfd7zXZ\x00", b"BZh",
+    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",  # OLE compound file: .xls/.doc/.ppt/.msg, often extension-less
+    b"%PDF-",
 )
 IMAGE_MAGIC = (b"\x89PNG", b"\xff\xd8\xff", b"GIF87a", b"GIF89a", b"BM", b"II*\x00", b"MM\x00*", b"RIFF")
 
@@ -780,8 +782,25 @@ def boundary_pattern(term: str) -> str:
     return r"(?i)(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])"
 
 
+def camel_pattern(term: str) -> str:
+    """Whole token (any case) as in `boundary_pattern`, plus the name as a camelCase part:
+    `ReportUtilJane`, `janeUtils`, `getJaneData`. Only for names the operator supplied:
+    automatically found terms stay whole-token, since a camelCase match on a common word
+    (`compute` in `computeIfAbsent`) breaks code."""
+    low = term.lower()
+    if not re.fullmatch(r"[a-z]{3,}", low):
+        return boundary_pattern(term)
+    cap = re.escape(low[0].upper() + low[1:])
+    first = f"[{low[0]}{low[0].upper()}]" + re.escape(low[1:])
+    return (
+        rf"(?<![A-Za-z0-9])(?i:{re.escape(low)})(?![A-Za-z0-9])"   # whole token, any case
+        rf"|(?<=[a-z0-9]){cap}(?![a-z])"                            # ...Util|Jane|, getJane|Data
+        rf"|(?<![A-Za-z0-9]){first}(?=[A-Z0-9_])"                   # jane|Utils, Jane|Util
+    )
+
+
 def write_brand_map(terms: list[str], work_root: Path, person: frozenset[str] = frozenset(),
-                    literal: frozenset[str] = frozenset()) -> Path:
+                    literal: frozenset[str] = frozenset(), camel: frozenset[str] = frozenset()) -> Path:
     """Pass-2: deterministic brand map. Terms whose lower-case form is in `literal` (company
     names and domains: they must also be caught inside identifiers like `AcmeUtils`) are
     case-insensitive substring rows; every other term (people, NER finds) matches whole
@@ -792,7 +811,8 @@ def write_brand_map(terms: list[str], work_root: Path, person: frozenset[str] = 
         is_lit = term.lower() in literal
         rows.append(
             {
-                "pattern": term if is_lit else boundary_pattern(term),
+                "pattern": term if is_lit else (camel_pattern(term) if term.lower() in camel
+                                                 else boundary_pattern(term)),
                 "replacement": person_pseudonym(term) if term.lower() in person else brand_pseudonym(term),
                 "is_regex": not is_lit,
                 "preserve_case": False,
@@ -949,11 +969,63 @@ def _tool_commit() -> str:
         return "unknown"
 
 
+def _code_digest() -> str:
+    """Hash of the pipeline's own scripts, so a run from a copy that is not a git checkout
+    (tool_commit "unknown") still identifies the code that produced it."""
+    h = hashlib.sha256()
+    for f in sorted(Path(__file__).resolve().parent.glob("*.py")):
+        h.update(f.name.encode() + b"\0" + hashlib.sha256(f.read_bytes()).digest())
+    return h.hexdigest()[:16]
+
+
+def delivery_terms(state: dict) -> list[str]:
+    """Every real value the run was told to hide: these must never appear in anything that
+    ships (zip name, the manifest inside the zip)."""
+    auto = [t for t in state.get("auto_brand_terms", []) if not is_dictionary_word(t)]
+    return [t for t in (*state.get("company_terms", []), *state.get("person_terms", []), *auto)
+            if len(t.strip()) >= 3]
+
+
+def check_zip_name(zip_name: str, terms: list[str]) -> None:
+    low = zip_name.lower()
+    hits = sorted({t for t in terms if t.lower() in low})
+    if hits:
+        raise RuntimeError(
+            f"Zip name {zip_name!r} contains {len(hits)} term(s) the run redacts. "
+            "Give a neutral name with --zip-name."
+        )
+
+
+def delivery_manifest(manifest: dict) -> dict:
+    """The copy of MANIFEST.json that ships inside the zip: no source path, repo slug or run
+    option values (company terms, people, address ranges, prune paths), only their counts.
+    The full manifest stays beside the zip, outside the delivery."""
+    out = {k: v for k, v in manifest.items() if k not in ("repo_slug", "source", "options")}
+    opts = manifest.get("options") or {}
+    out["options"] = {k: (len(v) if isinstance(v, list) else v) for k, v in opts.items()}
+    return out
+
+
 def _tree_digest(root: Path) -> str:
     h = hashlib.sha256()
     for f in sorted(p for p in root.rglob("*") if p.is_file()):
         h.update(str(f.relative_to(root)).encode() + b"\0" + hashlib.sha256(f.read_bytes()).digest())
     return h.hexdigest()[:16]
+
+
+REDACTION_TOKEN = r"ANON_(ORG|PER)_[0-9a-f]{12}|REDACTED_[A-Za-z0-9_]{6,}"  # POSIX ERE (git grep -E)
+
+
+def redaction_token_count(repo: Path) -> int:
+    """Lines at HEAD plus commit messages that carry this pipeline's own tokens. A source
+    with many of them is an earlier OUTPUT: re-scrubbing it cannot undo the first run's
+    replacements, so the run must start from the original repository."""
+    def git(*a: str) -> str:  # exit 1 = no match, 128 = no HEAD: both mean "none"
+        return subprocess.run(["git", *a], cwd=repo, capture_output=True, text=True).stdout
+
+    out = git("grep", "-I", "-c", "-E", REDACTION_TOKEN, "HEAD")
+    n = sum(int(l.rsplit(":", 1)[1]) for l in out.splitlines() if l.rsplit(":", 1)[-1].isdigit())
+    return n + len(git("log", "--all", "-E", f"--grep={REDACTION_TOKEN}", "--format=%H").split())
 
 
 def delivery_identity(clean: Path) -> dict:
@@ -980,12 +1052,20 @@ def check_not_redelivery(identity: dict, previous_manifest: Path) -> None:
 
 
 def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None = None,
-                        previous_manifest: Path | None = None, rulepack: Path | None = None) -> Path:
-    """Zip `clean/` with MANIFEST.json, RESIDUAL.json and gitleaks.json inside the zip, so
-    every delivery carries its own evidence."""
+                        previous_manifest: Path | None = None, rulepack: Path | None = None,
+                        zip_name: str | None = None) -> Path:
+    """Zip `clean/` with MANIFEST.json (value-free copy), RESIDUAL.json and gitleaks.json
+    inside the zip, so every delivery carries its own evidence without the run's terms."""
     work_root = work_root.resolve()
     clean = work_root / "clean"
-    zip_name = f"{repo_slug}_sanitized.zip"
+    state: dict = {}
+    state_path = work_root / "run_state.json"
+    if state_path.is_file():
+        state = json.loads(state_path.read_text())
+    zip_name = zip_name or state.get("zip_name") or f"{repo_slug}_sanitized.zip"
+    if not zip_name.endswith(".zip"):
+        zip_name += ".zip"
+    check_zip_name(zip_name, delivery_terms(state))
     zip_path = work_root / zip_name
     if zip_path.exists():
         zip_path.unlink()
@@ -996,10 +1076,6 @@ def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None =
 
     commits_before = (work_root / "commit_count_before.txt").read_text().strip()
     bundle_sha = load_result_json(work_root / "sanitized").get("bundle_sha256", "unknown")
-    state: dict = {}
-    state_path = work_root / "run_state.json"
-    if state_path.is_file():
-        state = json.loads(state_path.read_text())
 
     manifest = {
         "repo_slug": repo_slug,
@@ -1012,6 +1088,7 @@ def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None =
         ),
         "identity": identity,
         "tool_commit": _tool_commit(),
+        "code_digest": _code_digest(),
         "rulepack_digest": _tree_digest(rulepack) if rulepack and rulepack.is_dir() else None,
         "options": {k: state.get(k) for k in ("fast_mode", "company_terms", "person_terms", "internal_cidrs",
                                                "prune_globs", "keep_images", "author_names") if k in state},
@@ -1024,7 +1101,16 @@ def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None =
         ),
         "zip": zip_name,
     }
+    # Full manifest (real option values) stays with the operator; the zip gets the value-free one.
     (work_root / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    ship = work_root / "_delivery"
+    if ship.exists():
+        shutil.rmtree(ship)
+    ship.mkdir()
+    (ship / "MANIFEST.json").write_text(json.dumps(delivery_manifest(manifest), indent=2) + "\n")
+    for n in ("RESIDUAL.json", "gitleaks.json"):
+        if (work_root / n).is_file():
+            shutil.copy2(work_root / n, ship / n)
 
     excludes = [
         "*/node_modules/*",
@@ -1036,6 +1122,7 @@ def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None =
         "*/__pycache__/*",
     ]
     run(["zip", "-r", str(zip_path), "clean", *[f"-x{pat}" for pat in excludes]], cwd=work_root)
-    evidence = [n for n in ("MANIFEST.json", "RESIDUAL.json", "gitleaks.json") if (work_root / n).is_file()]
-    run(["zip", str(zip_path), *evidence], cwd=work_root)
+    evidence = [n for n in ("MANIFEST.json", "RESIDUAL.json", "gitleaks.json") if (ship / n).is_file()]
+    run(["zip", str(zip_path), *evidence], cwd=ship)
+    shutil.rmtree(ship)
     return zip_path
