@@ -1013,7 +1013,8 @@ def _tree_digest(root: Path) -> str:
     return h.hexdigest()[:16]
 
 
-REDACTION_TOKEN = r"ANON_(ORG|PER)_[0-9a-f]{12}|REDACTED_[A-Za-z0-9_]{6,}"  # POSIX ERE (git grep -E)
+# POSIX ERE (git grep -E): brand/person pseudonyms, redaction placeholders, pseudonymous emails.
+REDACTION_TOKEN = r"ANON_(ORG|PER)_[0-9a-f]{12}|REDACTED_[A-Za-z0-9_]{6,}|[a-z]+_[0-9a-f]{12}@example\.invalid"
 
 
 def redaction_token_count(repo: Path) -> int:

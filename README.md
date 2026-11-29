@@ -88,6 +88,12 @@ Without it, a source carrying this pipeline's own tokens (`ANON_ORG_…`, `ANON_
 `REDACTED_…`) is refused: re-running on an output cannot undo the first run's
 replacements, so always start from the original repository.
 
+`bash scripts/check_report_fixes.sh` runs the pipeline on a synthetic repo
+(`scripts/make_report_fixes_fixture.py`, invented values only) and prints PASS/FAIL for
+each of these safeguards: the zip-name refusal, the value-free manifest, the code digest,
+the password forms, extension-less office files, camelCase person names, code left
+intact, and the refusal of an already-scrubbed source.
+
 By default the company is also derived from author email domains (free-mail,
 GitHub/GitLab and `example`/`localhost` domains are ignored).
 

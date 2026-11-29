@@ -129,7 +129,7 @@ def cmd_clone(args: argparse.Namespace) -> int:
     tokens = redaction_token_count(dest)
     if tokens >= REDACTED_SOURCE_LIMIT and not args.allow_redacted_source:
         raise SystemExit(
-            f"The source already carries {tokens} redaction tokens (ANON_ORG_/ANON_PER_/REDACTED_): it is the "
+            f"The source already carries {tokens} redaction tokens (ANON_ORG_/ANON_PER_/REDACTED_/…@example.invalid): it is the "
             "output of an earlier scrub, not the original repository. Re-running on it cannot undo that run's "
             "replacements. Point --source at the original repository (or pass --allow-redacted-source)."
         )
