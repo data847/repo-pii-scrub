@@ -80,9 +80,53 @@ def test_placeholders_in_code_fail(key, src):
     assert "REDACTED_" not in json.dumps(found) and H not in json.dumps(found)  # value-free
 
 
-def test_brand_rename_inside_identifier_is_reported_not_failed():
-    found = steps.placeholder_findings(f"class ReportUtilANON_PER_{H} {{ void a() {{}} }}\n", "java")
+# ── ANON_* in identifiers: a warning only when the run's brand map made it ────
+RENAMED = f"class ReportUtilANON_PER_{H} {{ void a() {{}} }}\n"
+MAP = frozenset({f"ANON_PER_{H}"})
+
+
+def test_brand_map_rename_inside_identifier_is_a_warning():
+    found = steps.placeholder_findings(RENAMED, "java", MAP)
     assert found and all(f["rename"] for f in found)
+
+
+def test_anon_inside_identifier_not_in_brand_map_fails():
+    # e.g. an engine NER person literal (its own hash) that renamed a function
+    other = frozenset({"ANON_PER_ffffffffffff"})
+    found = steps.placeholder_findings(f"fn ANON_PER_{H}() {{}}\n", "rust", other)
+    assert found and not any(f["rename"] for f in found)
+
+
+def test_anon_inside_identifier_without_brand_map_fails():
+    found = steps.placeholder_findings(RENAMED, "java")  # no brand pass: empty set
+    assert found and not any(f["rename"] for f in found)
+
+
+def test_anon_outside_identifier_fails_even_if_in_brand_map():
+    found = steps.placeholder_findings(f"async function f() {{ const t = ANON_PER_{H} gen(u); }}\n",
+                                       "javascript", MAP)
+    assert found and not any(f["rename"] for f in found)
+
+
+def test_brand_map_replacements_reads_write_brand_map(tmp_path, monkeypatch):
+    monkeypatch.setenv("REPO_SANITIZER_SALT", "test-salt")
+    path = steps.write_brand_map(["Jordan", "Acme"], tmp_path, person=frozenset({"jordan"}),
+                                 literal=frozenset({"acme"}))
+    assert steps.brand_map_replacements(path) == {steps.person_pseudonym("Jordan"), steps.brand_pseudonym("Acme")}
+    assert steps.brand_map_replacements(None) == frozenset()
+    assert steps.brand_map_replacements(tmp_path / "missing.json") == frozenset()
+
+
+def test_check_uses_brand_map(tmp_path, monkeypatch):
+    monkeypatch.setenv("REPO_SANITIZER_SALT", "test-salt")
+    tok = steps.person_pseudonym("Jordan")
+    src = repo(tmp_path / "src", [{"R.java": "class ReportUtilJordan { }\n"}])
+    cln = repo(tmp_path / "cln", [{"R.java": f"class ReportUtil{tok} {{ }}\n"}])
+    bm = steps.write_brand_map(["Jordan"], tmp_path / "run", person=frozenset({"jordan"}))
+    ok = steps.code_safety_check(src, cln, [], brand_map=bm)
+    assert ok["passed"] and ok["identifier_renames"]["count"] == 1
+    bad = steps.code_safety_check(src, cln, [])                 # fast mode, no brand map
+    assert not bad["passed"] and bad["by_rule"] == {"placeholder_in_code": 1}
 
 
 def test_language_map():

@@ -267,7 +267,8 @@ def cmd_package(args: argparse.Namespace) -> int:
 
     # Gate 3 code safety: fail closed (no zip) when scrubbing broke code. No bypass flag.
     safety = code_safety_check(run_dir / "source", run_dir / "clean", state.get("prune_globs", []),
-                               expected_source_head=state.get("source_head"))
+                               expected_source_head=state.get("source_head"),
+                               brand_map=Path(state["brand_map"]) if state.get("brand_map") else None)
     (run_dir / "CODE_SAFETY.json").write_text(json.dumps(safety, indent=2) + "\n")
     print(f"Code safety: {safety['failure_count']} failure(s) "
           f"({', '.join(f'{k}={v}' for k, v in safety['by_rule'].items()) or 'none'}), "

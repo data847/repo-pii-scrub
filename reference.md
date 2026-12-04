@@ -65,7 +65,8 @@ In fast mode there is no brand pass; `sanitize` materializes `clean/` itself.
 2. Code-safety gate → `CODE_SAFETY.json`: ast-grep parses every code file; a HEAD file
    that parsed in `source/` but not in `clean/`, or a placeholder token outside string
    content/comments in HEAD or any history blob, fails the gate and nothing is zipped
-   (brand/person pseudonyms inside identifiers are reported as `identifier_renames`).
+   (brand-map pseudonyms from `brand_map.json` inside identifiers are reported as
+   `identifier_renames`; any other `ANON_*` in an identifier fails).
    Code files missing from `clean/` are reported only. See README "The code-safety gate".
 3. Zip → `{repo_slug}_sanitized.zip`, including full `.git` history.
 4. `MANIFEST.json` — commits before, commits delivered, bundle SHA, secret-scan path,

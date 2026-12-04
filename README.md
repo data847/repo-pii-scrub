@@ -42,9 +42,12 @@ longer compiles, while the engine's own (string/comment-zoned) post-check never 
 - **(b) placeholder placement** — every placeholder token (`REDACTED_…<hex>`,
   `ANON_PER_/ANON_ORG_<hex>`, `<hex>.example.invalid`, `user_/author_<hex>@example.invalid`)
   in HEAD **and in every unique code blob of the rewritten history** must sit inside string
-  content or a comment; anywhere else fails the gate. Brand/person pseudonyms that are part
-  of an identifier (`AcmeUtils` → `ANON_ORG_<h>Utils`) are deliberate repo-wide renames by
-  the brand map: they are listed under `identifier_renames`, not failed;
+  content or a comment; anywhere else fails the gate. One exception: an `ANON_ORG_/ANON_PER_`
+  token inside an identifier (`AcmeUtils` → `ANON_ORG_<h>Utils`) that is a `replacement` in
+  the run's `brand_map.json` is a deliberate repo-wide rename, listed under
+  `identifier_renames` and not failed. An `ANON_*` token in an identifier that the brand map
+  did not produce (e.g. an engine NER person literal renaming a function), or any run with no
+  brand map (fast mode without terms), fails;
 - **(c) missing code files** (report only) — code files in `source/` HEAD that are gone
   from `clean/` HEAD and not covered by the prune list (a deny glob or rename removed them).
 

@@ -1012,9 +1012,19 @@ PLACEHOLDER_TOKEN = re.compile(
     r"|(?P<anon>ANON_(?:PER|ORG)_[0-9a-f]{12})"
     r"|(?P<redacted>REDACTED_(?:[A-Z0-9_]+_)?[0-9a-f]{12}|REDACTED_[0-9a-f]{6,}|TERM_[0-9a-f]{12})"
 )
-# Brand/person pseudonyms inside identifiers are deliberate, repo-wide renames by the brand
-# map (`AcmeUtils` -> `ANON_ORG_<h>Utils`): reported, not failed. Every other placement fails.
-RENAMES_FAIL = False
+# A brand/person pseudonym inside an identifier is a deliberate, repo-wide rename ONLY when the
+# run's brand map produced it (`AcmeUtils` -> `ANON_ORG_<h>Utils`, Gate 2b): reported, not
+# failed. Any other ANON_* in code (e.g. an engine NER person literal that renamed a function)
+# fails, as does every other placeholder outside string content / comments.
+
+
+def brand_map_replacements(brand_map: Path | None) -> frozenset[str]:
+    """The `replacement` tokens of the run's brand_map.json (write_brand_map); empty when the
+    run had no brand pass (fast mode without terms)."""
+    if brand_map is None or not brand_map.is_file():
+        return frozenset()
+    rows = json.loads(brand_map.read_text(encoding="utf-8"))
+    return frozenset(r["replacement"] for r in rows if isinstance(r, dict) and r.get("replacement"))
 
 
 def _sg_root(text: str, lang: str):
@@ -1084,9 +1094,10 @@ def _first_error_line(root) -> int | None:
     return err.range().start.line + 1 if err is not None else None
 
 
-def placeholder_findings(text: str, lang: str) -> list[dict]:
+def placeholder_findings(text: str, lang: str, renames: frozenset[str] = frozenset()) -> list[dict]:
     """Every placeholder token in `text` that is not wholly inside string content or a
-    comment: [{"class", "line", "node", "rename"}] (value-free)."""
+    comment: [{"class", "line", "node", "rename"}] (value-free). `rename` is True only for an
+    ANON_* token inside an identifier node that is one of `renames` (the brand map's tokens)."""
     hits = list(PLACEHOLDER_TOKEN.finditer(text))
     if not hits:
         return []
@@ -1100,7 +1111,11 @@ def placeholder_findings(text: str, lang: str) -> list[dict]:
         node = _node_at(root, s, e)
         kind = node.kind()
         in_error = kind == "ERROR" or any(a.kind() == "ERROR" for a in node.ancestors())
-        rename = (m.lastgroup == "anon" and not in_error
+        # tree-sitter recovers around a mask that replaced a keyword (`const t = <mask> gen(u)`):
+        # the mask parses as an identifier and the ERROR lands on a sibling, so look there too.
+        parent = node.parent()
+        in_error = in_error or (parent is not None and parent.find(kind="ERROR") is not None)
+        rename = (m.lastgroup == "anon" and not in_error and m.group() in renames
                   and ("identifier" in kind or kind in _IDENTIFIER_KINDS))
         out.append({"class": m.lastgroup, "line": text.count("\n", 0, s) + 1, "node": kind, "rename": rename})
     return out
@@ -1173,17 +1188,20 @@ def _prune_matcher(prune_globs) -> callable:
 
 
 def code_safety_check(source: Path, clean: Path, prune_globs=None, *,
-                      expected_source_head: str | None = None, sample_cap: int = 200) -> dict:
+                      expected_source_head: str | None = None, brand_map: Path | None = None,
+                      sample_cap: int = 200) -> dict:
     """Gate 3 code-safety report (value-free: rule, file, line, blob, node kind).
 
     (a) parse_regression — HEAD code file parsed without ERROR nodes in `source` (the
         pruned original) but has one in `clean`.
     (b) placeholder_in_code — a placeholder token outside string content / comments, in
-        HEAD or in any unique blob of the rewritten history.
+        HEAD or in any unique blob of the rewritten history. Exception, reported as
+        `identifier_renames`: a `brand_map` replacement token inside an identifier.
     (c) missing_code_files — report only: code files in source HEAD, absent from clean
         HEAD and not covered by `prune_globs`.
     `failures` lists (a) and (b); the caller fails the gate when it is non-empty."""
     source, clean = source.resolve(), clean.resolve()
+    rename_tokens = brand_map_replacements(brand_map)
     failures: list[dict] = []
     renames: list[dict] = []
     source_head = run(["git", "rev-parse", "HEAD"], cwd=source).stdout.strip()
@@ -1223,11 +1241,11 @@ def code_safety_check(source: Path, clean: Path, prune_globs=None, *,
             key = (sha, lang)
             if key not in cache:
                 text = cln_reader.text(sha)
-                cache[key] = placeholder_findings(text, lang) if text is not None else []
+                cache[key] = placeholder_findings(text, lang, rename_tokens) if text is not None else []
             for f in cache[key]:
                 rec = {"rule": "placeholder_in_code", "file": path, "line": f["line"], "blob": sha[:12],
                        "token_class": f["class"], "node": f["node"]}
-                if f["rename"] and not RENAMES_FAIL:
+                if f["rename"]:
                     renames.append(rec)
                 else:
                     failures.append(rec)

@@ -29,8 +29,9 @@ straight to `package`.
 zipped, no bypass flag) if (a) a HEAD file that parsed cleanly in `source/` has a syntax
 error in `clean/`, or (b) a placeholder token (`REDACTED_…`, `ANON_PER_/ANON_ORG_…`,
 `<hex>.example.invalid`, `user_/author_<hex>@example.invalid`) sits outside string content or a
-comment in HEAD or any history blob. Brand/person pseudonyms inside identifiers are reported
-as `identifier_renames`, not failed. Code files missing from `clean/` are reported only.
+comment in HEAD or any history blob. Only brand-map pseudonyms (`replacement` in the run's
+`brand_map.json`) inside identifiers are reported as `identifier_renames` instead of failing;
+any other `ANON_*` in an identifier fails. Code files missing from `clean/` are reported only.
 Details: `CODE_SAFETY.json` (value-free; also in the zip). A failure means a rule matched
 code: fix it in `rules/regex/pii_patterns.yaml` (with a case in `tests/test_rules.py`) and
 re-run from `clone`.
