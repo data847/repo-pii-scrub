@@ -7,7 +7,7 @@ Gates:
   1 clone     — clone or copy source repo
   2 sanitize  — repo-sanitizer scan + sanitize (Pass-1)
   2b brand-map— Pass-2 brand map + Pass-3 apply-map, materialize clean clone
-  3 package   — gitleaks assertion + zip + MANIFEST.json
+  3 package   — gitleaks assertion + code-safety gate (CODE_SAFETY.json) + zip + MANIFEST.json
 
 Full git history is delivered. The sanitizer's own gates decide whether a repo is
 clean; `package` adds an independent gitleaks check before zipping.
@@ -37,6 +37,7 @@ from steps import (  # noqa: E402
     prune_history,
     prune_patterns,
     assert_no_secrets,
+    code_safety_check,
     brand_pseudonym,
     person_pseudonym,
     brand_worklist_terms,
@@ -144,6 +145,8 @@ def cmd_clone(args: argparse.Namespace) -> int:
         domains = author_domain_terms(dest)
         state["auto_brand_terms"] = [
             *domains, *copyright_terms(dest, company=(*state.get("company_terms", []), *domains))]
+    # The code-safety gate compares the scrubbed HEAD against this exact commit.
+    state["source_head"] = run_git_head(dest)
     # People from git history, redacted wherever their names appear (no NER needed).
     state["auto_person_terms"] = author_name_terms(dest, state.get("author_names", "full"))
     mark_gate(state_path, state, "clone", "sanitize")
@@ -262,11 +265,31 @@ def cmd_package(args: argparse.Namespace) -> int:
     print(f"Residual scan: {residual['total']} possible misses "
           f"({', '.join(f'{k}={v}' for k, v in list(residual['by_rule'].items())[:8]) or 'none'}) -> RESIDUAL.json")
 
+    # Gate 3 code safety: fail closed (no zip) when scrubbing broke code. No bypass flag.
+    safety = code_safety_check(run_dir / "source", run_dir / "clean", state.get("prune_globs", []),
+                               expected_source_head=state.get("source_head"),
+                               brand_map=Path(state["brand_map"]) if state.get("brand_map") else None)
+    (run_dir / "CODE_SAFETY.json").write_text(json.dumps(safety, indent=2) + "\n")
+    print(f"Code safety: {safety['failure_count']} failure(s) "
+          f"({', '.join(f'{k}={v}' for k, v in safety['by_rule'].items()) or 'none'}), "
+          f"{safety['identifier_renames']['count']} identifier rename(s), "
+          f"{safety['missing_code_files']['count']} code file(s) missing vs source, "
+          f"{safety['history_code_blobs']} history code blob(s) checked -> CODE_SAFETY.json")
+    if not safety["passed"]:
+        where = ", ".join(f"{f['rule']} @ {f['file']}:{f['line']}" for f in safety["failures"][:5])
+        raise SystemExit(
+            f"CODE SAFETY GATE FAILED: scrubbing broke code in {safety['failure_count']} place(s): {where}"
+            f"{' ...' if safety['failure_count'] > 5 else ''}. Nothing was packaged. See "
+            f"{run_dir / 'CODE_SAFETY.json'}; fix the rule that matched code (rules/regex/pii_patterns.yaml) "
+            "and re-run from `clone`."
+        )
+
     zip_path = package_deliverable(
         run_dir, state["repo_slug"], residual,
         previous_manifest=Path(args.previous_manifest) if args.previous_manifest else None,
         rulepack=Path(state["rulepack"]),
         zip_name=args.zip_name,
+        code_safety=safety,
     )
     state["zip"] = zip_path.name
     mark_gate(state_path, state, "package", "done")
@@ -274,6 +297,13 @@ def cmd_package(args: argparse.Namespace) -> int:
     print(f"Zip: {zip_path}")
     print(f"Manifest: {run_dir / 'MANIFEST.json'} (full, keep private; the zip carries a value-free copy)")
     return 0
+
+
+def run_git_head(repo: Path) -> str:
+    import subprocess
+
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True,
+                          text=True, check=True).stdout.strip()
 
 
 def cmd_status(args: argparse.Namespace) -> int:

@@ -20,10 +20,21 @@ adds an independent gitleaks check before zipping.
 | 1 clone | `orchestrator.py clone` | Clone or copy source; record baseline commit count |
 | 2 sanitize | `orchestrator.py sanitize` | Pass-1 scrub (regex, secrets, endpoints, NER) |
 | 2b brand-map | `orchestrator.py brand-map` | Pass-2/Pass-3 brand pseudonyms; materialize `clean/` |
-| 3 package | `orchestrator.py package` | gitleaks assertion + zip + `MANIFEST.json` |
+| 3 package | `orchestrator.py package` | gitleaks assertion + code-safety gate (`CODE_SAFETY.json`) + zip + `MANIFEST.json` |
 
 In fast mode (`--fast`) NER is off and there is no brand pass, so `sanitize` goes
 straight to `package`.
+
+**Code-safety gate.** `package` parses every code file with ast-grep and fails (nothing
+zipped, no bypass flag) if (a) a HEAD file that parsed cleanly in `source/` has a syntax
+error in `clean/`, or (b) a placeholder token (`REDACTED_…`, `ANON_PER_/ANON_ORG_…`,
+`<hex>.example.invalid`, `user_/author_<hex>@example.invalid`) sits outside string content or a
+comment in HEAD or any history blob. Only brand-map pseudonyms (`replacement` in the run's
+`brand_map.json`) inside identifiers are reported as `identifier_renames` instead of failing;
+any other `ANON_*` in an identifier fails. Code files missing from `clean/` are reported only.
+Details: `CODE_SAFETY.json` (value-free; also in the zip). A failure means a rule matched
+code: fix it in `rules/regex/pii_patterns.yaml` (with a case in `tests/test_rules.py`) and
+re-run from `clone`.
 
 ## Prerequisites
 
@@ -80,7 +91,8 @@ export PII_SCRUB_NER_SERVICE_URL=http://127.0.0.1:8765
 3. **Gate 1** — `clone`. Report commits before scrub.
 4. **Gate 2** — `sanitize --pre-scan`. Report sanitizer `result.json` gate status.
 5. **Gate 2b** — `brand-map`, passing `--term` for each known brand/org name.
-6. **Gate 3** — `package`. Deliver zip path + `MANIFEST.json`.
+6. **Gate 3** — `package`. Deliver zip path + `MANIFEST.json`. A code-safety failure is a
+   hard stop: report the `CODE_SAFETY.json` rule/file/line list, never hand over the repo.
 
 Stop and report if any gate fails; do not hand over a deliverable from a failed
 run. A `sanitize` gate failure means the rulepack needs work — fix it and re-run
@@ -115,6 +127,7 @@ Full walkthrough: [examples.md](examples.md)
 | `brand_map.json`, `sanitized-brands/` | 2b |
 | `clean/` | 2b — materialized sanitized repo, full history |
 | `gitleaks.json`, `gitleaks.log` | 3 — independent secret scan (locations only) |
+| `CODE_SAFETY.json` | 3 — parse regressions, placeholders in code, missing code files |
 | **`{slug}_sanitized.zip`**, `MANIFEST.json` | 3 |
 
 ## Verifying the pipeline
@@ -126,7 +139,14 @@ against it and asserts that none of them survive:
 
 ```bash
 python scripts/run_pipeline_verification.py --reuse-fixture
+bash scripts/check_code_safety.sh        # scrubbing leaves code intact (fast mode)
+python -m pytest tests/                  # rule + gate unit tests
 ```
+
+Rule notes: `config_assignment_secret` masks only quoted values, whole config lines and
+`--flag=value` (never calls, `ident.member`, keywords/types, semver); `deny_globs` list config
+names per extension (`config.json`, not `config.*`, which deleted `config.go`); the zip keeps
+`dist/` and `build/`.
 
 ## Using a local repo (skip remote clone)
 
@@ -145,7 +165,7 @@ python scripts/orchestrator.py init \
 - [ ] Verify rules/ rulepack exists (see rules/README.md)
 - [ ] Collect brand/org terms to pass to brand-map
 - [ ] Run gates 1–3; report sanitizer gate pass/fail
-- [ ] Report: zip path, commits delivered, gitleaks result, bundle SHA
+- [ ] Report: zip path, commits delivered, gitleaks result, code-safety result, bundle SHA
 ```
 
 ## Key paths

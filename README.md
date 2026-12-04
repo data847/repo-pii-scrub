@@ -20,11 +20,62 @@ than being one opaque command that either works or silently ships a leak.
 | 1 | `clone` | Clone/copy the source, record baseline commit count |
 | 2 | `sanitize` | Pass-1: redact PII/secrets/endpoints, rewrite all history, run gates |
 | 2b | `brand-map` | Pass-2 brand map + Pass-3 `apply-map` across all history |
-| 3 | `package` | gitleaks assertion, zip the deliverable, write `MANIFEST.json` |
+| 3 | `package` | gitleaks assertion, **code-safety gate** (`CODE_SAFETY.json`), zip the deliverable, write `MANIFEST.json` |
 
 Full git history is delivered. The sanitizer's own gates are what decide whether a repo
 is clean, so a `sanitize` failure means the rulepack needs a term added — not that the
 gate should be bypassed.
+
+## The code-safety gate (Gate 3)
+
+The engine rewrites history by applying regexes to raw blob bytes, with no idea which
+bytes are code. A rule that matches in code position replaces code with a placeholder
+(`errors.New(...)` → `REDACTED_<h>(...)`, `await` → a mask) and the delivered repo no
+longer compiles, while the engine's own (string/comment-zoned) post-check never sees it.
+`package` therefore parses the code itself, with ast-grep (tree-sitter), before zipping:
+
+- **(a) parse regression** — every HEAD code file (Go, Rust, Python, JS, TS/TSX, Java,
+  Kotlin, Ruby, PHP, C#, C, C++, Swift, Scala, Lua, Bash, by extension) that parsed
+  without errors in `source/` (the pruned original, compared by HEAD objects; the gate
+  also checks `source/` HEAD is still the commit recorded at `clone`) but has a syntax
+  error in `clean/` fails the gate;
+- **(b) placeholder placement** — every placeholder token (`REDACTED_…<hex>`,
+  `ANON_PER_/ANON_ORG_<hex>`, `<hex>.example.invalid`, `user_/author_<hex>@example.invalid`)
+  in HEAD **and in every unique code blob of the rewritten history** must sit inside string
+  content or a comment; anywhere else fails the gate. One exception: an `ANON_ORG_/ANON_PER_`
+  token inside an identifier (`AcmeUtils` → `ANON_ORG_<h>Utils`) that is a `replacement` in
+  the run's `brand_map.json` is a deliberate repo-wide rename, listed under
+  `identifier_renames` and not failed. An `ANON_*` token in an identifier that the brand map
+  did not produce (e.g. an engine NER person literal renaming a function), or any run with no
+  brand map (fast mode without terms), fails;
+- **(c) missing code files** (report only) — code files in `source/` HEAD that are gone
+  from `clean/` HEAD and not covered by the prune list (a deny glob or rename removed them).
+
+The result is written to `CODE_SAFETY.json` in the run directory (rule, file, line, blob,
+node kind — never a value) and summarised in `MANIFEST.json`; the copy inside the zip lists
+missing files by extension only, since their paths come from the original tree. Any (a)/(b)
+failure stops `package` with nothing zipped. There is no bypass flag: fix the rule that
+matched code and re-run from `clone`.
+
+`bash scripts/check_code_safety.sh` runs the pipeline (`--fast`) on a synthetic repo
+(`scripts/make_code_safety_fixture.py`, invented values only) and prints PASS/FAIL per
+check: the audited code shapes stay byte-identical, secrets in string literals are
+redacted in HEAD and history, the gate passes, `config.go`/`settings.py` survive and
+`build/` source is in the zip. `python -m pytest tests/` runs the rule and gate unit tests
+(git and ast-grep-py only).
+
+### Rule changes that keep code intact
+
+- `config_assignment_secret` masks a value only when it is quoted, a whole config line
+  (`KEY: value`, `KEY=value`, with SCREAMING_CASE key, no spaces around `=`, or a value
+  with a digit/symbol), or a `--x-token=value` flag; never a call, `ident.member`,
+  keyword/type, semver or `$VAR`. The line-start `password = x` rule follows the same
+  logic, so `password = request.form[...]`/`getpass()` stay.
+- `deny_globs` no longer use `<name>.*` for config names: the engine matches them on the
+  basename in every commit, so `**/config.*` deleted `config.go`, `settings.py`,
+  `database.py`, `token.go` and `vault_client.go` from all history. They are now one entry per
+  config extension (`json yaml yml ini properties toml env conf cfg xml`).
+- The zip no longer excludes `dist/` and `build/`: anything tracked in git ships.
 
 ## The brand pass (Gate 2b)
 
@@ -99,7 +150,7 @@ GitHub/GitLab and `example`/`localhost` domains are ignored).
 
 Every run also ends with a **residual scan**: the finished tree is re-checked against all
 the rules, and any archive, compiled or image blob still in history is counted. `package`
-puts `MANIFEST.json`, `RESIDUAL.json` and `gitleaks.json` **inside the zip**, so every
+puts `MANIFEST.json`, `RESIDUAL.json`, `gitleaks.json` and `CODE_SAFETY.json` **inside the zip**, so every
 delivery carries its evidence. The manifest records the HEAD commit, tree and object set,
 the tool commit, a digest of the pipeline code, a rulepack digest and the options used.
 The copy inside the zip is value-free: no source path or repo slug, and the options are
@@ -252,7 +303,10 @@ org__service-b   /abs/path/to/service-b
     ├── ner_service_manager.py          # shared NER service lifecycle
     ├── make_pii_fixture.py             # fixture generator
     ├── verify_pii_fixture.py           # leak scanner + detector self-check
-    └── run_pipeline_verification.py    # end-to-end verification
+    ├── run_pipeline_verification.py    # end-to-end verification (also requires a passing CODE_SAFETY.json)
+    ├── make_code_safety_fixture.py     # code-shape fixture for the code-safety gate
+    └── check_code_safety.sh            # one-command code-safety check
+tests/                                  # pytest: rule regression + code-safety gate
 ```
 
 ## Security notes

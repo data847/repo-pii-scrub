@@ -97,6 +97,10 @@ def check_prerequisites() -> None:
         require_tool(tool)
     if not os.environ.get("REPO_SANITIZER_SALT", "").strip():
         raise RuntimeError("REPO_SANITIZER_SALT must be set (never commit this value)")
+    try:
+        import ast_grep_py  # noqa: F401  (the Gate 3 code-safety check parses code with it)
+    except ImportError as exc:
+        raise RuntimeError("ast-grep-py is not installed: pip install -r requirements.txt") from exc
 
 
 def _sanitizer_fast_args(fast: bool) -> list[str]:
@@ -962,6 +966,328 @@ def residual_scan(clean: Path, rules: Path, *, per_rule_cap: int = 25) -> dict:
     return {"total": sum(counts.values()), "by_rule": dict(sorted(counts.items(), key=lambda kv: -kv[1])), "samples": samples}
 
 
+# ── Code-safety gate (Gate 3) ─────────────────────────────────────────────────
+# The engine rewrites history by applying regexes to raw blob bytes, with no idea of the
+# language: a match in CODE position (`errors.New` -> `REDACTED_x`, `await` -> a mask)
+# breaks compilation. This gate parses every code file with ast-grep (tree-sitter) and
+# fails the package step when (a) a HEAD file that parsed cleanly before scrubbing has a
+# syntax error after it, or (b) any of the pipeline's placeholder tokens, in HEAD or any
+# blob of the rewritten history, sits outside string content or a comment.
+CODE_LANGUAGES = {
+    ".go": "go", ".rs": "rust", ".py": "python", ".pyi": "python",
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript",
+    ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx",
+    ".java": "java", ".kt": "kotlin", ".kts": "kotlin", ".rb": "ruby", ".php": "php",
+    ".cs": "csharp", ".c": "c", ".h": "c", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp",
+    ".hpp": "cpp", ".hh": "cpp", ".hxx": "cpp", ".swift": "swift", ".scala": "scala",
+    ".sc": "scala", ".lua": "lua", ".sh": "bash", ".bash": "bash",
+}
+# Leaf kinds whose whole text is literal content or a comment (a placeholder there is
+# data, never code). Kinds a grammar lacks raise RuntimeError and are skipped.
+_CONTENT_KINDS = (
+    "comment", "line_comment", "block_comment", "multiline_comment", "doc_comment", "comment_content",
+    "string_content", "string_fragment", "interpreted_string_literal_content",
+    "raw_string_literal_content", "raw_string_content", "string_literal_content",
+    "multiline_string_fragment", "line_str_text", "multi_line_str_text", "jsx_text",
+    "heredoc_content", "escape_sequence",
+)
+# Whole string literals: allowed minus their code children (interpolations), so grammars
+# without a content leaf kind (Scala, C# verbatim, Bash single quotes) are still covered.
+_LITERAL_KINDS = (
+    "string", "string_literal", "raw_string", "raw_string_literal", "verbatim_string_literal",
+    "interpreted_string_literal", "template_string", "encapsed_string", "line_string_literal",
+    "multi_line_string_literal", "interpolated_string", "heredoc_body", "nowdoc_body",
+    "character_literal", "char_literal",
+)
+_IDENTIFIER_KINDS = ("constant", "name", "simple_identifier")
+# Shell: an unquoted argument / assignment value is a literal word (data), so a mask there
+# cannot break syntax. The command name itself stays code.
+_DATA_WORD_KINDS = {"bash": ("word",)}
+_CODE_WORD_PARENTS = ("command_name",)
+# The pipeline's own tokens (engine masks, brand/person pseudonyms, pseudonymous emails and
+# hosts). Group names say which class a hit is; the report never carries the token itself.
+PLACEHOLDER_TOKEN = re.compile(
+    r"(?P<email>(?:user|author)_[0-9a-f]{12}@example\.invalid)"
+    r"|(?P<host>[0-9a-f]{8,}\.example\.invalid)"
+    r"|(?P<anon>ANON_(?:PER|ORG)_[0-9a-f]{12})"
+    r"|(?P<redacted>REDACTED_(?:[A-Z0-9_]+_)?[0-9a-f]{12}|REDACTED_[0-9a-f]{6,}|TERM_[0-9a-f]{12})"
+)
+# A brand/person pseudonym inside an identifier is a deliberate, repo-wide rename ONLY when the
+# run's brand map produced it (`AcmeUtils` -> `ANON_ORG_<h>Utils`, Gate 2b): reported, not
+# failed. Any other ANON_* in code (e.g. an engine NER person literal that renamed a function)
+# fails, as does every other placeholder outside string content / comments.
+
+
+def brand_map_replacements(brand_map: Path | None) -> frozenset[str]:
+    """The `replacement` tokens of the run's brand_map.json (write_brand_map); empty when the
+    run had no brand pass (fast mode without terms)."""
+    if brand_map is None or not brand_map.is_file():
+        return frozenset()
+    rows = json.loads(brand_map.read_text(encoding="utf-8"))
+    return frozenset(r["replacement"] for r in rows if isinstance(r, dict) and r.get("replacement"))
+
+
+def _sg_root(text: str, lang: str):
+    try:
+        from ast_grep_py import SgRoot
+    except ImportError as exc:  # fail closed: the gate cannot run without the parser
+        raise RuntimeError("ast-grep-py is required for the code-safety gate: pip install -r requirements.txt") from exc
+    return SgRoot(text, lang).root()
+
+
+def _find_kind(root, kind: str) -> list:
+    try:
+        return root.find_all(kind=kind)
+    except RuntimeError:  # this grammar has no such kind
+        return []
+
+
+def code_language(path: str) -> str | None:
+    return CODE_LANGUAGES.get(os.path.splitext(path)[1].lower())
+
+
+def _allowed_spans(root, lang: str = "") -> list[tuple[int, int]]:
+    """Character spans of string content and comments (and shell argument words)."""
+    spans = []
+    for kind in _DATA_WORD_KINDS.get(lang, ()):
+        for n in _find_kind(root, kind):
+            parent = n.parent()
+            if parent is None or parent.kind() not in _CODE_WORD_PARENTS:
+                r = n.range()
+                spans.append((r.start.index, r.end.index))
+    for kind in _CONTENT_KINDS:
+        for n in _find_kind(root, kind):
+            r = n.range()
+            spans.append((r.start.index, r.end.index))
+    for kind in _LITERAL_KINDS:
+        for n in _find_kind(root, kind):
+            r = n.range()
+            start, end = r.start.index, r.end.index
+            cuts = sorted(
+                (c.range().start.index, c.range().end.index) for c in n.named_children()
+                if c.kind() not in _CONTENT_KINDS
+            )
+            for cs, ce in cuts:
+                if cs > start:
+                    spans.append((start, cs))
+                start = max(start, ce)
+            if end > start:
+                spans.append((start, end))
+    return spans
+
+
+def _node_at(root, start: int, end: int):
+    """Deepest node covering [start, end)."""
+    node = root
+    while True:
+        for c in node.children():
+            r = c.range()
+            if r.start.index <= start and end <= r.end.index:
+                node = c
+                break
+        else:
+            return node
+
+
+def _first_error_line(root) -> int | None:
+    err = root.find(kind="ERROR")
+    return err.range().start.line + 1 if err is not None else None
+
+
+def placeholder_findings(text: str, lang: str, renames: frozenset[str] = frozenset()) -> list[dict]:
+    """Every placeholder token in `text` that is not wholly inside string content or a
+    comment: [{"class", "line", "node", "rename"}] (value-free). `rename` is True only for an
+    ANON_* token inside an identifier node that is one of `renames` (the brand map's tokens)."""
+    hits = list(PLACEHOLDER_TOKEN.finditer(text))
+    if not hits:
+        return []
+    root = _sg_root(text, lang)
+    spans = _allowed_spans(root, lang)
+    out = []
+    for m in hits:
+        s, e = m.start(), m.end()
+        if any(a <= s and e <= b for a, b in spans):
+            continue
+        node = _node_at(root, s, e)
+        kind = node.kind()
+        in_error = kind == "ERROR" or any(a.kind() == "ERROR" for a in node.ancestors())
+        # tree-sitter recovers around a mask that replaced a keyword (`const t = <mask> gen(u)`):
+        # the mask parses as an identifier and the ERROR lands on a sibling, so look there too.
+        parent = node.parent()
+        in_error = in_error or (parent is not None and parent.find(kind="ERROR") is not None)
+        rename = (m.lastgroup == "anon" and not in_error and m.group() in renames
+                  and ("identifier" in kind or kind in _IDENTIFIER_KINDS))
+        out.append({"class": m.lastgroup, "line": text.count("\n", 0, s) + 1, "node": kind, "rename": rename})
+    return out
+
+
+def _git_lines(repo: Path, *args: str) -> list[str]:
+    return run(["git", *args], cwd=repo).stdout.splitlines()
+
+
+def _head_files(repo: Path) -> dict[str, str]:
+    """path -> blob sha for every regular file at HEAD (symlinks and submodules skipped)."""
+    out = run(["git", "ls-tree", "-r", "-z", "HEAD"], cwd=repo).stdout
+    files = {}
+    for rec in filter(None, out.split("\0")):
+        meta, _, path = rec.partition("\t")
+        mode, typ, sha = meta.split()
+        if typ == "blob" and mode in ("100644", "100755"):
+            files[path] = sha
+    return files
+
+
+class _BlobReader:
+    """One `git cat-file --batch` process for many blobs."""
+
+    def __init__(self, repo: Path):
+        self.proc = subprocess.Popen(["git", "cat-file", "--batch"], cwd=str(repo),
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def text(self, sha: str) -> str | None:
+        assert self.proc.stdin and self.proc.stdout
+        self.proc.stdin.write(sha.encode() + b"\n")
+        self.proc.stdin.flush()
+        header = self.proc.stdout.readline().split()
+        if len(header) < 3 or header[1] != b"blob":
+            return None
+        data = self.proc.stdout.read(int(header[2]))
+        self.proc.stdout.read(1)
+        if b"\0" in data[:8192]:
+            return None
+        return data.decode("utf-8", "replace")
+
+    def close(self) -> None:
+        if self.proc.stdin:
+            self.proc.stdin.close()
+        self.proc.wait()
+
+
+def _history_code_blobs(repo: Path) -> dict[str, str]:
+    """blob sha -> a path it appears under, for every code-language blob in any commit."""
+    listing = subprocess.run(["git", "rev-list", "--objects", "--all"], cwd=str(repo),
+                             capture_output=True, check=True).stdout
+    check = subprocess.run(
+        ["git", "cat-file", "--batch-check=%(objectname) %(objecttype) %(rest)"],
+        cwd=str(repo), input=listing, capture_output=True, check=True,
+    ).stdout.decode("utf-8", "replace")
+    blobs: dict[str, str] = {}
+    for line in check.splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) == 3 and parts[1] == "blob" and code_language(parts[2]):
+            blobs.setdefault(parts[0], parts[2])
+    return blobs
+
+
+def _prune_matcher(prune_globs) -> callable:
+    from fnmatch import fnmatch
+
+    globs = [g for g in (prune_globs or []) if not g.startswith("re:")]
+    regexes = [re.compile(g[3:]) for g in (prune_globs or []) if g.startswith("re:")]
+    return lambda p: any(fnmatch(p, g) for g in globs) or any(r.search(p) for r in regexes)
+
+
+def code_safety_check(source: Path, clean: Path, prune_globs=None, *,
+                      expected_source_head: str | None = None, brand_map: Path | None = None,
+                      sample_cap: int = 200) -> dict:
+    """Gate 3 code-safety report (value-free: rule, file, line, blob, node kind).
+
+    (a) parse_regression — HEAD code file parsed without ERROR nodes in `source` (the
+        pruned original) but has one in `clean`.
+    (b) placeholder_in_code — a placeholder token outside string content / comments, in
+        HEAD or in any unique blob of the rewritten history. Exception, reported as
+        `identifier_renames`: a `brand_map` replacement token inside an identifier.
+    (c) missing_code_files — report only: code files in source HEAD, absent from clean
+        HEAD and not covered by `prune_globs`.
+    `failures` lists (a) and (b); the caller fails the gate when it is non-empty."""
+    source, clean = source.resolve(), clean.resolve()
+    rename_tokens = brand_map_replacements(brand_map)
+    failures: list[dict] = []
+    renames: list[dict] = []
+    source_head = run(["git", "rev-parse", "HEAD"], cwd=source).stdout.strip()
+    if expected_source_head and source_head != expected_source_head:
+        failures.append({"rule": "source_changed", "file": None, "line": None})
+
+    src_files, cln_files = _head_files(source), _head_files(clean)
+    src_reader, cln_reader = _BlobReader(source), _BlobReader(clean)
+    langs: dict[str, int] = {}
+    parsed = 0
+    try:
+        # (a) parse regression at HEAD
+        for path, sha in sorted(cln_files.items()):
+            lang = code_language(path)
+            if not lang or path not in src_files:
+                continue
+            langs[lang] = langs.get(lang, 0) + 1
+            if src_files[path] == sha:
+                continue  # unchanged blob: cannot have regressed
+            after = cln_reader.text(sha)
+            before = src_reader.text(src_files[path])
+            if after is None or before is None:
+                continue
+            parsed += 1
+            err = _first_error_line(_sg_root(after, lang))
+            if err is not None and _first_error_line(_sg_root(before, lang)) is None:
+                failures.append({"rule": "parse_regression", "file": path, "line": err})
+
+        # (b) placeholder placement over HEAD + every unique blob in history
+        blobs = _history_code_blobs(clean)
+        for path, sha in cln_files.items():
+            if code_language(path):
+                blobs[sha] = path  # prefer the HEAD path in the report
+        cache: dict[tuple[str, str], list[dict]] = {}
+        for sha, path in sorted(blobs.items(), key=lambda kv: kv[1]):
+            lang = code_language(path)
+            key = (sha, lang)
+            if key not in cache:
+                text = cln_reader.text(sha)
+                cache[key] = placeholder_findings(text, lang, rename_tokens) if text is not None else []
+            for f in cache[key]:
+                rec = {"rule": "placeholder_in_code", "file": path, "line": f["line"], "blob": sha[:12],
+                       "token_class": f["class"], "node": f["node"]}
+                if f["rename"]:
+                    renames.append(rec)
+                else:
+                    failures.append(rec)
+    finally:
+        src_reader.close()
+        cln_reader.close()
+
+    # (c) code files that disappeared (deny globs / path renames), report only
+    pruned = _prune_matcher(prune_globs)
+    missing = sorted(p for p in src_files if code_language(p) and p not in cln_files and not pruned(p))
+
+    by_rule: dict[str, int] = {}
+    for f in failures:
+        by_rule[f["rule"]] = by_rule.get(f["rule"], 0) + 1
+    return {
+        "passed": not failures,
+        "failure_count": len(failures),
+        "by_rule": by_rule,
+        "failures": failures[:sample_cap],
+        "identifier_renames": {"count": len(renames), "samples": renames[:sample_cap]},
+        "missing_code_files": {"count": len(missing), "files": missing[:sample_cap]},
+        "head_code_files": sum(langs.values()),
+        "head_files_reparsed": parsed,
+        "history_code_blobs": len(blobs),
+        "languages": dict(sorted(langs.items())),
+        "source_head": source_head,
+    }
+
+
+def delivery_code_safety(report: dict) -> dict:
+    """The CODE_SAFETY.json that ships in the zip. Missing-file paths come from the
+    ORIGINAL tree (they can name the company), so only their count and extensions ship."""
+    out = {k: v for k, v in report.items() if k not in ("missing_code_files", "source_head")}
+    files = report.get("missing_code_files", {}).get("files", [])
+    exts: dict[str, int] = {}
+    for f in files:
+        e = os.path.splitext(f)[1].lower() or "(none)"
+        exts[e] = exts.get(e, 0) + 1
+    out["missing_code_files"] = {"count": report.get("missing_code_files", {}).get("count", 0), "by_extension": exts}
+    return out
+
+
 def _tool_commit() -> str:
     try:
         return run(["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parents[1]).stdout.strip()
@@ -1054,9 +1380,10 @@ def check_not_redelivery(identity: dict, previous_manifest: Path) -> None:
 
 def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None = None,
                         previous_manifest: Path | None = None, rulepack: Path | None = None,
-                        zip_name: str | None = None) -> Path:
-    """Zip `clean/` with MANIFEST.json (value-free copy), RESIDUAL.json and gitleaks.json
-    inside the zip, so every delivery carries its own evidence without the run's terms."""
+                        zip_name: str | None = None, code_safety: dict | None = None) -> Path:
+    """Zip `clean/` with MANIFEST.json (value-free copy), RESIDUAL.json, gitleaks.json and
+    CODE_SAFETY.json inside the zip, so every delivery carries its own evidence without the
+    run's terms."""
     work_root = work_root.resolve()
     clean = work_root / "clean"
     state: dict = {}
@@ -1100,6 +1427,15 @@ def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None =
             {"total": residual["total"], "by_rule": residual["by_rule"], "details": "RESIDUAL.json"}
             if residual is not None else None
         ),
+        "code_safety": (
+            {"passed": code_safety["passed"], "failure_count": code_safety["failure_count"],
+             "by_rule": code_safety["by_rule"],
+             "identifier_renames": code_safety["identifier_renames"]["count"],
+             "missing_code_files": code_safety["missing_code_files"]["count"],
+             "head_code_files": code_safety["head_code_files"],
+             "history_code_blobs": code_safety["history_code_blobs"], "details": "CODE_SAFETY.json"}
+            if code_safety is not None else None
+        ),
         "zip": zip_name,
     }
     # Full manifest (real option values) stays with the operator; the zip gets the value-free one.
@@ -1112,18 +1448,21 @@ def package_deliverable(work_root: Path, repo_slug: str, residual: dict | None =
     for n in ("RESIDUAL.json", "gitleaks.json"):
         if (work_root / n).is_file():
             shutil.copy2(work_root / n, ship / n)
+    if code_safety is not None:
+        (ship / "CODE_SAFETY.json").write_text(json.dumps(delivery_code_safety(code_safety), indent=2) + "\n")
 
+    # `dist/` and `build/` are NOT excluded: in many repos they are real source directories
+    # (Go `build/` packages, hand-written `dist/` scripts), and anything tracked in git ships.
     excludes = [
         "*/node_modules/*",
         "*/.venv/*",
         "*/vendor/*",
-        "*/dist/*",
-        "*/build/*",
         "*/.next/*",
         "*/__pycache__/*",
     ]
     run(["zip", "-r", str(zip_path), "clean", *[f"-x{pat}" for pat in excludes]], cwd=work_root)
-    evidence = [n for n in ("MANIFEST.json", "RESIDUAL.json", "gitleaks.json") if (ship / n).is_file()]
+    evidence = [n for n in ("MANIFEST.json", "RESIDUAL.json", "gitleaks.json", "CODE_SAFETY.json")
+                if (ship / n).is_file()]
     run(["zip", str(zip_path), *evidence], cwd=ship)
     shutil.rmtree(ship)
     return zip_path
