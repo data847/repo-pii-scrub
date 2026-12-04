@@ -207,7 +207,18 @@ def main() -> int:
         hits = json.loads(secret_scan.read_text())
         log(f"\nIndependent secret scan (gitleaks): {len(hits)} real finding(s)")
 
-    ok = code_repo == 0 and code_zip == 0
+    # Gate 3 must have run and passed: scrubbing may not break code (HEAD or history).
+    code_safety_ok = False
+    safety_path = run_dir / "CODE_SAFETY.json"
+    if safety_path.is_file():
+        safety = json.loads(safety_path.read_text())
+        code_safety_ok = safety.get("failure_count", 1) == 0 and safety.get("passed") is True
+        log(f"\nCode safety: {safety.get('failure_count')} failure(s) {safety.get('by_rule')}, "
+            f"{safety.get('identifier_renames', {}).get('count')} identifier rename(s)")
+    else:
+        log("\nCode safety: CODE_SAFETY.json missing")
+
+    ok = code_repo == 0 and code_zip == 0 and code_safety_ok
     log("\n" + ("=" * 60))
     log("VERIFICATION PASSED" if ok else "VERIFICATION FAILED")
     log("=" * 60)
