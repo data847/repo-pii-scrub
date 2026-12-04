@@ -1,6 +1,11 @@
 # Scrub engine. Not published to PyPI — install from source.
 repo-sanitizer @ git+https://github.com/Fermatix/repo-sanitizer.git
-git-filter-repo>=2.45.0
+# The engine needs git-filter-repo 2.47+.
+git-filter-repo>=2.47.0
+# Gate 3 code-safety check: tree-sitter parsing of the scrubbed code.
+ast-grep-py==0.51.3
+# Rulepack / config loading (steps.py, verify_pii_fixture.py).
+pyyaml>=6.0
 
 # Also required, installed separately (not pip-installable):
 #   gitleaks   — secret detection  (brew install gitleaks)
